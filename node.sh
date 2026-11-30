@@ -16,7 +16,8 @@
 #    7. Creates node "KTS-01"  (RAM 256000 MB, DISK 80000 MB)
 #    8. Creates allocations 25565-25600
 #    9. Writes /etc/pterodactyl/config.yml straight from the panel (signed)
-#   10. NODE FIX: docker repair, config verify, wings restart + port check
+#   10. NODE FIX: docker network/pool repair (fixes "Pool overlaps"), config
+#       verify, wings restart + port check
 #   11. Lists nodes:  [1] [KTS-01] - [https://node.example.com]
 #       "-Enter Number of node to fix and start:" -> fix + start that node
 #   12. Asks/confirms the PANEL fqdn
@@ -266,6 +267,187 @@ if ! confirm "Proceed with creation now?" y; then
   exit 0
 fi
 
+# ==================== DOCKER NETWORK / POOL HELPERS ==========================
+# Wings always wants its container network (pterodactyl_nw) on 172.18.0.0/16.
+# If that range is already taken by a leftover wings network, a compose stack or
+# Docker's own automatic pool, wings dies with:
+#   failed to configure docker environment ... Pool overlaps with other one
+WINGS_NET_NAME="pterodactyl_nw"
+WINGS_SUBNET_DEFAULT="172.18.0.0/16"
+WINGS_SUBNET_CANDIDATES="172.31.0.0/24 172.30.0.0/24 172.29.0.0/24 10.250.0.0/24 10.251.0.0/24 10.252.0.0/24 10.253.0.0/24 10.254.0.0/24"
+DOCKER_DAEMON_CHANGED=0
+
+ensure_docker_daemon() {
+  local f=/etc/docker/daemon.json before
+  DOCKER_DAEMON_CHANGED=0
+  mkdir -p /etc/docker
+  before=$(mktemp)
+  if [[ -f $f ]]; then cp "$f" "$before" 2>/dev/null || : >"$before"; else : >"$before"; fi
+
+  if [[ ! -s $f ]]; then
+    cat >"$f" <<'JSON'
+{
+  "log-driver": "local",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "storage-driver": "overlay2",
+  "live-restore": true,
+  "default-address-pools": [
+    { "base": "10.200.0.0/16", "size": 24 },
+    { "base": "10.201.0.0/16", "size": 24 }
+  ]
+}
+JSON
+  elif have jq; then
+    if jq '. + {
+          "log-driver": (. ["log-driver"] // "local"),
+          "default-address-pools": [
+            { "base": "10.200.0.0/16", "size": 24 },
+            { "base": "10.201.0.0/16", "size": 24 }
+          ]
+        }' "$f" >"$f.kts" 2>/dev/null; then
+      mv "$f.kts" "$f"
+    else
+      rm -f "$f.kts"
+    fi
+    # a docker0 bridge sitting inside the wings range is the same conflict
+    if grep -q '172\.18\.' "$f" 2>/dev/null; then
+      if jq '.bip = "172.17.0.1/16"' "$f" >"$f.kts" 2>/dev/null; then
+        mv "$f.kts" "$f"
+      else
+        rm -f "$f.kts"
+      fi
+    fi
+  fi
+
+  cmp -s "$before" "$f" || DOCKER_DAEMON_CHANGED=1
+  rm -f "$before"
+  return 0
+}
+
+docker_wait() {
+  systemctl enable docker >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 40); do
+    if docker info >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+net_prefix_of() { # 172.18.0.0/16 -> "172.18."   172.31.0.0/24 -> "172.31.0."
+  local base=${1%/*} bits=${1#*/}
+  if [[ ${bits:-24} -le 16 ]]; then
+    printf '%s.' "$(printf '%s' "$base" | cut -d. -f1-2)"
+  else
+    printf '%s.' "$(printf '%s' "$base" | cut -d. -f1-3)"
+  fi
+}
+
+gateway_for() { printf '%s.1' "$(printf '%s' "${1%/*}" | cut -d. -f1-3)"; }
+
+subnet_in_use() { # host addresses, routes and existing docker networks
+  local cidr=$1 pfx re
+  [[ -n "$cidr" ]] || return 1
+  pfx=$(net_prefix_of "$cidr")
+  [[ -n "$pfx" ]] || return 1
+  re=${pfx//./\\.}
+  ip -o addr show 2>/dev/null | grep -Eq "inet ${re}" && return 0
+  ip -o route show 2>/dev/null | grep -Eq "${re}" && return 0
+  if docker network ls -q 2>/dev/null | grep -q .; then
+    docker network inspect $(docker network ls -q 2>/dev/null) 2>/dev/null \
+      | grep -Eq "\"Subnet\": \"${re}" && return 0
+  fi
+  return 1
+}
+
+pick_wings_subnet() {
+  local c
+  for c in $WINGS_SUBNET_CANDIDATES; do
+    if ! subnet_in_use "$c"; then printf '%s' "$c"; return 0; fi
+  done
+  printf '%s' "10.254.0.0/24"
+}
+
+strip_docker_block() { # drop any existing top-level docker: block
+  awk '
+    /^docker:[[:space:]]*$/ { skip = 1; next }
+    skip && /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = 0 }
+    skip { next }
+    { print }
+  ' "$1"
+}
+
+apply_docker_network() { # <config.yml> <subnet> <gateway>
+  local cfg=$1 subnet=$2 gw=$3 tmp
+  [[ -f "$cfg" ]] || return 1
+  tmp=$(mktemp)
+  strip_docker_block "$cfg" >"$tmp" 2>/dev/null || return 1
+  cat >>"$tmp" <<YAML
+docker:
+  network:
+    interface: ${gw}
+    name: ${WINGS_NET_NAME}
+    network_mode: ${WINGS_NET_NAME}
+    driver: bridge
+    is_internal: false
+    enable_icc: true
+    network_mtu: 1500
+    interfaces:
+      v4:
+        subnet: ${subnet}
+        gateway: ${gw}
+YAML
+  umask 077
+  install -m 0600 "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  return 0
+}
+
+# Remove the overlap, then prove wings can claim its subnet.
+repair_docker_network() {
+  local cfg="$CONFIG_DIR/config.yml"
+  WINGS_V4_SUBNET=""; WINGS_V4_GATEWAY=""; WINGS_V4_CHANGED=0; WINGS_V4_OLD=""
+
+  systemctl stop wings >/dev/null 2>&1 || true
+  ensure_docker_daemon || true
+  systemctl restart docker >/dev/null 2>&1 || true
+  docker_wait || return 1
+
+  # leftover wings networks from earlier failed starts are the usual culprit
+  docker network rm "$WINGS_NET_NAME" pterodactyl0 >/dev/null 2>&1 || true
+  docker network prune -f >/dev/null 2>&1 || true
+
+  local subnet gw
+  subnet=$(awk '/^[[:space:]]+subnet:[[:space:]]*[0-9]/{print $2; exit}' "$cfg" 2>/dev/null || true)
+  [[ -n "$subnet" ]] || subnet="$WINGS_SUBNET_DEFAULT"
+  gw=$(gateway_for "$subnet")
+
+  if [[ ! -f "$cfg" ]]; then
+    WINGS_V4_SUBNET="$subnet"; WINGS_V4_GATEWAY="$gw"
+    return 0
+  fi
+
+  local probe="kts-netcheck-$$" cand cgw found=0
+  if subnet_in_use "$subnet" \
+     || ! docker network create --driver bridge --subnet "$subnet" --gateway "$gw" "$probe" >/dev/null 2>&1; then
+    WINGS_V4_OLD="$subnet"
+    for cand in $WINGS_SUBNET_CANDIDATES; do
+      cgw=$(gateway_for "$cand")
+      if subnet_in_use "$cand"; then continue; fi
+      if docker network create --driver bridge --subnet "$cand" --gateway "$cgw" "$probe" >/dev/null 2>&1; then
+        apply_docker_network "$cfg" "$cand" "$cgw" || return 1
+        subnet="$cand"; gw="$cgw"; WINGS_V4_CHANGED=1; found=1
+        break
+      fi
+    done
+    [[ $found -eq 1 ]] || return 1
+  fi
+  docker network rm "$probe" >/dev/null 2>&1 || true
+
+  WINGS_V4_SUBNET="$subnet"; WINGS_V4_GATEWAY="$gw"
+  return 0
+}
+
 # ================================ STEP 4 =====================================
 step "WINGS INSTALL (first)"
 
@@ -278,21 +460,14 @@ fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 ok "Docker: $(docker --version 2>/dev/null || echo unknown)"
 
-mkdir -p /etc/docker
-if [[ ! -s /etc/docker/daemon.json ]]; then
-  cat >/etc/docker/daemon.json <<'JSON'
-{
-  "log-driver": "local",
-  "log-opts": { "max-size": "10m", "max-file": "3" },
-  "storage-driver": "overlay2",
-  "live-restore": true
-}
-JSON
+ensure_docker_daemon || true
+if [[ "$DOCKER_DAEMON_CHANGED" == "1" ]]; then
   systemctl restart docker >/dev/null 2>&1 || true
-  ok "Docker daemon tuned (local log driver, overlay2, live-restore)"
+  ok "Docker daemon tuned (pools moved off 172.18.0.0/16)"
 else
   ok "Docker daemon.json kept as-is"
 fi
+docker_wait || die "Docker did not start."
 
 mkdir -p "$CONFIG_DIR" "$DATA_DIR/volumes" "$DATA_DIR/archives" /var/run/wings
 chmod 700 "$CONFIG_DIR"
@@ -611,22 +786,32 @@ fix_node() { # fix_node <id> <name>
     warn "wings will refuse to start. Use the tunnel/proxy option, or issue a cert with certbot."
   fi
 
-  spin "Repairing Docker (restart + wait until ready)" bash -c '
-    systemctl enable --now docker >/dev/null 2>&1
-    systemctl restart docker
-    for i in $(seq 1 30); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done
-    exit 1' || die "Docker did not come back up."
+  say "  ${D}Repairing Docker networking (address pools + stale networks)…${R}"
+  if ! repair_docker_network; then
+    die "Docker networking could not be repaired — run: docker network prune -f && systemctl restart docker"
+  fi
+  if [[ "${WINGS_V4_CHANGED:-0}" == "1" ]]; then
+    warn "Docker pool ${WINGS_V4_OLD} was already taken → wings switched to ${WINGS_V4_SUBNET}"
+  fi
+  if [[ -n "${WINGS_V4_SUBNET:-}" ]]; then
+    ok "wings network: ${WINGS_NET_NAME} · ${WINGS_V4_SUBNET} · gateway ${WINGS_V4_GATEWAY}"
+  fi
 
   spin "Verifying the Wings binary" bash -c "install -d /var/run/wings && '$WINGS_BIN' --version" \
     || die "Wings binary is missing or broken."
 
   systemctl daemon-reload
   systemctl reset-failed wings >/dev/null 2>&1 || true
-  spin "Restarting wings" systemctl restart wings || {
-    say ""; say "  ${D}Last 25 log lines:${R}"
-    journalctl -u wings -n 25 --no-pager 2>/dev/null | sed 's/^/     /' || true
-    die "wings failed to start."
-  }
+  if ! spin "Starting wings" systemctl restart wings; then
+    warn "wings did not start — repairing docker networking and retrying once"
+    repair_docker_network || true
+    systemctl reset-failed wings >/dev/null 2>&1 || true
+    if ! spin "Starting wings (retry)" systemctl restart wings; then
+      say ""; say "  ${D}Last 25 log lines:${R}"
+      journalctl -u wings -n 25 --no-pager 2>/dev/null | sed 's/^/     /' || true
+      die "wings failed to start."
+    fi
+  fi
 
   local up=0
   for _ in $(seq 1 30); do
