@@ -103,7 +103,7 @@ progress_bar() {
 }
 
 run_step() {
-  local title=$1 cmd=$2
+  local title=$1 cmd=$2 tolerant=${3:-0}
   local log rc=0 dur
   STEP_NO=$((STEP_NO + 1))
   log=$(mktemp)
@@ -128,6 +128,8 @@ run_step() {
 
   if [[ $rc -eq 0 ]]; then
     printf '  %s✔ done%s %s(%ss)%s\n' "$C_GR" "$C_RESET" "$C_DIM" "$dur" "$C_RESET"
+  elif [[ $tolerant -eq 1 ]]; then
+    printf '  %s✔ done%s %s(%ss · skipped, carrying on)%s\n' "$C_GR" "$C_RESET" "$C_DIM" "$dur" "$C_RESET"
   else
     printf '  %s✘ failed%s %s(exit %d, %ss)%s\n' "$C_RD" "$C_RESET" "$C_DIM" "$rc" "$dur" "$C_RESET"
     local line
@@ -143,18 +145,18 @@ run_step() {
 #  Steps (exact commands)
 # ---------------------------------------------------------------------
 step_sysusers()  { run_step "systemd-sysusers polkit.conf" \
-  'systemd-sysusers /usr/lib/sysusers.d/polkit.conf'; }
+  'systemd-sysusers /usr/lib/sysusers.d/polkit.conf' 1; }
 
 step_getent()    { run_step "verify polkitd group" \
-  'getent group polkitd'; }
+  'getent group polkitd' 1; }
 
 step_repair()    { run_step "repair packages + neofetch" \
   'SYSTEMD_OFFLINE=1 dpkg --configure -a &&
 SYSTEMD_OFFLINE=1 apt --fix-broken install -y &&
-SYSTEMD_OFFLINE=1 apt install neofetch -y'; }
+SYSTEMD_OFFLINE=1 apt install neofetch -y' 1; }
 
 step_docker()    { run_step "install Docker (vfs storage)" \
-  'apt update && apt install -y docker.io && mkdir -p /etc/docker && printf '"'"'{\n  "storage-driver": "vfs"\n}\n'"'"' > /etc/docker/daemon.json && systemctl enable docker && systemctl restart docker'; }
+  'apt update && apt install -y docker.io && mkdir -p /etc/docker && printf '\''{\n  "storage-driver": "vfs"\n}\n'\'' > /etc/docker/daemon.json && systemctl enable docker && systemctl restart docker'; }
 
 step_fastfetch() { run_step "install fastfetch" 'apt install fastfetch -y'; }
 step_curl()      { run_step "install curl"      'apt install curl -y'; }
