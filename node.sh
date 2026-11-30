@@ -1,42 +1,46 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  PTERODACTYL  ::  KTS ONE-SHOT NODE BUILDER
+#  PTERODACTYL  ::  KTS ONE-SHOT NODE BUILDER  (panel-local, no API key)
 # ------------------------------------------------------------------------------
-#  What this does, in order:
-#    1. "Premium" animated banner + pre-flight checks
-#    2. Asks for the PANEL fqdn + an Application API key (ptla_...)
-#    3. Asks for the NODE fqdn
-#    4. Asks whether the tunnel / DNS is already created (y/N) - y continues
-#    5. Installs Wings + Docker FIRST
-#    6. Creates location "KTS" on the panel
-#    7. Creates node "KTS-01"  (RAM 256000 MB, DISK 80000 MB)
-#    8. Creates an allocation (port range) for the node
-#    9. NODE FIX: pulls the signed wings config, repairs docker + config,
-#       restarts wings and verifies it is listening
-#   10. Lists the nodes like:  [1] [KTS-01] - [https://node.example.com]
-#   11. "-Enter Number of node to fix and start:" -> fix + start that node
-#   12. Streams live logs (journalctl -fu wings) into this terminal session
+#  Run this ON THE PANEL VPS as root. It needs no API key: it reads/writes the
+#  panel's own database through the panel's own Laravel code, so everything is
+#  automatic.
 #
-#  RUN (on the NODE machine, as root):
+#  What it does, in order:
+#    1. Animated banner + pre-flight (finds the panel install, php, jq, docker)
+#    2. Asks for the NODE fqdn
+#    3. Asks whether the tunnel / DNS is already created (y/N) - y continues
+#    4. y/N to proceed
+#    5. Installs Wings + Docker FIRST
+#    6. Creates location "KTS" directly in the panel database
+#    7. Creates node "KTS-01"  (RAM 256000 MB, DISK 80000 MB)
+#    8. Creates allocations 25565-25600
+#    9. Writes /etc/pterodactyl/config.yml straight from the panel (signed)
+#   10. NODE FIX: docker repair, config verify, wings restart + port check
+#   11. Lists nodes:  [1] [KTS-01] - [https://node.example.com]
+#       "-Enter Number of node to fix and start:" -> fix + start that node
+#   12. Asks/confirms the PANEL fqdn
+#   13. Streams live logs (journalctl -u wings -f) in this terminal
+#
+#  RUN:
 #      chmod +x pterodactyl-kts-setup.sh
 #      sudo ./pterodactyl-kts-setup.sh
 #
-#  Defaults can be overridden with env vars:
-#      KTS_LOCATION=KTS KTS_NODE=KTS-01 KTS_RAM=256000 KTS_DISK=80000
+#  Overrides:
+#      KTS_PANEL_DIR=/var/www/pterodactyl KTS_RAM=256000 KTS_DISK=80000
 #      KTS_PORTS=25565-25600 KTS_NO_ANIM=1
 # ==============================================================================
 
 set -Eeuo pipefail
 
 # ------------------------------- TUNABLES ------------------------------------
+PANEL_DIR="${KTS_PANEL_DIR:-/var/www/pterodactyl}"
 LOCATION_NAME="${KTS_LOCATION:-KTS}"
 LOCATION_SHORT="${KTS_LOCATION_SHORT:-kts}"
 NODE_NAME="${KTS_NODE:-KTS-01}"
 NODE_RAM="${KTS_RAM:-256000}"      # MB  (256000 MB = 250 GB)
 NODE_DISK="${KTS_DISK:-80000}"     # MB
 NODE_PORTS="${KTS_PORTS:-25565-25600}"
-DAEMON_PORT="${KTS_DAEMON_PORT:-8080}"
-SFTP_PORT="${KTS_SFTP_PORT:-2022}"
 CONFIG_DIR="/etc/pterodactyl"
 DATA_DIR="/var/lib/pterodactyl"
 WINGS_BIN="/usr/local/bin/wings"
@@ -85,13 +89,13 @@ banner() {
     printf '%s%s%s\n' "${grad[$((i % ${#grad[@]}))]}" "${lines[$i]}" "$R"
     [[ "$ANIM" == "1" ]] || sleep 0.05
   done
-  printf '  %s%sNODE BUILDER · pterodactyl · wings · auto-fix · live logs%s\n' "$D" "$B" "$R"
+  printf '  %s%sNODE BUILDER · panel-local · wings · auto-fix · live logs%s\n' "$D" "$B" "$R"
   hr
 }
 
 typewriter() {
   local text=$1 delay=${2:-0.008} i
-  if [[ "$ANIM" == "1" ]]; then say "$text"; return; fi
+  if [[ "$ANIM" == "1" ]]; then say "$text"; return 0; fi
   for ((i = 0; i < ${#text}; i++)); do
     printf '%s' "${text:$i:1}"
     sleep "$delay"
@@ -122,7 +126,7 @@ spin() {
   return "$rc"
 }
 
-bar() { # bar <percent 0-100> <label>
+bar() {
   local pct=$1 label=${2:-} width=34 filled i out=""
   filled=$((pct * width / 100))
   for ((i = 0; i < width; i++)); do
@@ -138,7 +142,7 @@ need_root() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-ask() { # ask <prompt> <default>
+ask() {
   local prompt=$1 def=${2:-} ans
   if [[ -n "$def" ]]; then
     printf '%s%s%s %s[%s]%s: ' "$B" "$prompt" "$R" "$D" "$def" "$R"
@@ -149,15 +153,7 @@ ask() { # ask <prompt> <default>
   printf '%s' "${ans:-$def}"
 }
 
-ask_secret() {
-  local prompt=$1 ans
-  printf '%s%s%s: ' "$B" "$prompt" "$R"
-  read -rs ans </dev/tty || ans=""
-  printf '\n'
-  printf '%s' "$ans"
-}
-
-confirm() { # confirm <prompt> <default y|n>
+confirm() {
   local prompt=$1 def=${2:-n} ans
   printf '%s%s%s [%s]: ' "$B" "$prompt" "$R" "$([[ $def == y ]] && echo 'Y/n' || echo 'y/N')"
   read -r ans </dev/tty || ans=""
@@ -172,53 +168,55 @@ install_pkg() {
   else return 1; fi
 }
 
-# ---------------------------- PANEL API CLIENT -------------------------------
-PANEL_URL=""
-API_KEY=""
-CURL_OPTS=(-sS --max-time 45)
-API_BODY_F=$(mktemp); API_CODE_F=$(mktemp)
-trap 'cleanup_term; rm -f "$API_BODY_F" "$API_CODE_F"' EXIT
-
-# Responses are parked in files because some calls run inside the spinner's
-# background subshell, where plain variables would not survive.
-api() { # api <METHOD> <PATH> [JSON]
-  local method=$1 path=$2 data=${3:-}
-  local out; out=$(mktemp)
-  local args=(-X "$method" "${CURL_OPTS[@]}"
-    -H "Authorization: Bearer $API_KEY"
-    -H "Accept: Application/vnd.pterodactyl.v1+json"
-    -H "Content-Type: application/json")
-  [[ -n "$data" ]] && args+=(-d "$data")
-  local code
-  code=$(curl "${args[@]}" -o "$out" -w '%{http_code}' "${PANEL_URL}${path}" || true)
-  printf '%s' "$code" >"$API_CODE_F"
-  cat "$out" >"$API_BODY_F"
-  rm -f "$out"
-  [[ "$code" =~ ^2 ]]
-}
-
-api_body() { cat "$API_BODY_F" 2>/dev/null || true; }
-api_code() { cat "$API_CODE_F" 2>/dev/null || true; }
-api_msg()  { api_body | head -c 400; }
-
-# ================================ STEP 1 =====================================
+# ================================ STEP 0 =====================================
 banner
-typewriter "  ${D}Initialising the KTS installer. Talking to the panel, building the node.${R}"
+typewriter "  ${D}Panel-local mode: no API key. Reading the panel database directly.${R}"
 say ""
 
 need_root
+export DEBIAN_FRONTEND=noninteractive
 
 step "PRE-FLIGHT"
-spin "Installing required tools (curl, jq, ca-certificates, tar)" install_pkg curl jq ca-certificates tar || true
-[[ -f /etc/os-release ]] && ok "OS: $(. /etc/os-release; echo "${PRETTY_NAME:-$ID}")"
-have curl || die "curl is missing and could not be installed."
-have jq   || die "jq is missing and could not be installed."
-ok "curl $(curl --version | head -n1 | awk '{print $2}') · jq $(jq --version)"
+spin "Installing required tools (jq, ca-certificates, curl, tar)" install_pkg jq ca-certificates curl tar || true
+have jq || die "jq is missing and could not be installed."
+ok "jq $(jq --version)"
 
-# ================================ STEP 2 =====================================
+# find the panel
+if [[ -f "$PANEL_DIR/artisan" ]]; then
+  ok "Panel found: ${PANEL_DIR}"
+else
+  warn "No panel at ${PANEL_DIR}"
+  for c in /var/www/pterodactyl /var/www/html/pterodactyl /srv/pterodactyl /var/www/pterodactyl-panel; do
+    if [[ -f "$c/artisan" ]]; then PANEL_DIR="$c"; ok "Panel found: ${PANEL_DIR}"; break; fi
+  done
+fi
+if [[ ! -f "$PANEL_DIR/artisan" ]]; then
+  alt=$(ask "Full path to the panel folder" "/var/www/pterodactyl")
+  PANEL_DIR=${alt%/}
+  [[ -f "$PANEL_DIR/artisan" ]] || die "No panel (artisan) at $PANEL_DIR"
+fi
+
+have php || die "PHP CLI not found. Install php-cli (the panel host normally has it)."
+ok "PHP $(php -r 'echo PHP_VERSION;')"
+
+PANEL_USER=$(stat -c '%U' "$PANEL_DIR" 2>/dev/null || echo www-data)
+ok "Panel runs as user: ${PANEL_USER}"
+
+PANEL_RUNNER=""
+if have runuser; then PANEL_RUNNER="runuser"
+elif have sudo; then PANEL_RUNNER="sudo"
+else warn "Neither runuser nor sudo found — the panel bridge will run as root."
+fi
+
+# panel URL from .env (used for display + wings 'remote')
+PANEL_ENV_URL=""
+if [[ -f "$PANEL_DIR/.env" ]]; then
+  PANEL_ENV_URL=$(grep -E '^APP_URL=' "$PANEL_DIR/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"' || true)
+fi
+
+# ================================ STEP 1 =====================================
 step "PANEL DETAILS"
-say "  ${D}Use the panel URL exactly as you open it in the browser.${R}"
-panel_input=$(ask "Panel FQDN (e.g. panel.example.com)" "")
+panel_input=$(ask "Panel FQDN (e.g. panel.example.com)" "${PANEL_ENV_URL:-}")
 [[ -n "$panel_input" ]] || die "Panel FQDN is required."
 panel_input=${panel_input#http://}; panel_input=${panel_input#https://}; panel_input=${panel_input%/}
 PANEL_SCHEME="https"
@@ -226,14 +224,7 @@ if confirm "Is the panel served over plain http (no SSL)?" n; then PANEL_SCHEME=
 PANEL_URL="${PANEL_SCHEME}://${panel_input}"
 ok "Panel URL: ${CY}${PANEL_URL}${R}"
 
-say "  ${D}Create one in the panel: Admin → Application API → Create New Key${R}"
-say "  ${D}(needs read & write on Nodes, Allocations and Locations).${R}"
-API_KEY=$(ask_secret "Application API key (ptla_...)")
-[[ ${#API_KEY} -ge 20 ]] || die "That API key looks too short."
-spin "Authenticating against the panel API" api GET "/api/application/nodes?per_page=1" \
-  || die "Panel API refused the key (HTTP $(api_code)). $(api_msg)"
-
-# ================================ STEP 3 =====================================
+# ================================ STEP 2 =====================================
 step "NODE DETAILS"
 NODE_FQDN=$(ask "Node FQDN (e.g. node.example.com)" "")
 NODE_FQDN=${NODE_FQDN#http://}; NODE_FQDN=${NODE_FQDN#https://}; NODE_FQDN=${NODE_FQDN%/}
@@ -245,12 +236,13 @@ say "    location : ${CY}${LOCATION_NAME}${R} (short: ${LOCATION_SHORT})"
 say "    node     : ${CY}${NODE_NAME}${R}"
 say "    fqdn     : ${CY}${NODE_FQDN}${R}"
 say "    ram      : ${CY}${NODE_RAM} MB${R}   disk: ${CY}${NODE_DISK} MB${R}"
-say "    ports    : ${CY}${NODE_PORTS}${R}  (daemon ${DAEMON_PORT}, sftp ${SFTP_PORT})"
+say "    ports    : ${CY}${NODE_PORTS}${R}"
+say "    database : ${CY}${PANEL_DIR}${R}"
 
-# ================================ STEP 4 =====================================
+# ================================ STEP 3 =====================================
 step "TUNNEL / DNS CHECK"
-say "  ${D}Before the node can be built, the tunnel or DNS record for"
-say "  ${NODE_FQDN} must already exist and point at this machine.${R}"
+say "  ${D}The tunnel or DNS record for ${NODE_FQDN} must already point"
+say "  at this machine before the node can be reached.${R}"
 if ! confirm "Have you created the tunnel / DNS for ${NODE_FQDN} ?" n; then
   say ""
   warn "Nothing was changed. Create the tunnel / DNS first, then run me again."
@@ -263,9 +255,9 @@ NODE_SCHEME="https"
 if confirm "Is wings running behind that proxy/tunnel (Cloudflare etc.)?" y; then
   BEHIND_PROXY=true
   NODE_SCHEME="http"
-  ok "Node registered as behind_proxy (scheme http, tunnel terminates SSL)."
+  ok "Node will be registered as behind_proxy (tunnel terminates SSL)."
 else
-  ok "Node registered as direct https."
+  ok "Node will be registered as direct https (needs a real certificate)."
 fi
 
 say ""
@@ -274,9 +266,8 @@ if ! confirm "Proceed with creation now?" y; then
   exit 0
 fi
 
-# ================================ STEP 5 =====================================
+# ================================ STEP 4 =====================================
 step "WINGS INSTALL (first)"
-export DEBIAN_FRONTEND=noninteractive
 
 if have docker && docker info >/dev/null 2>&1; then
   ok "Docker already present: $(docker --version)"
@@ -350,108 +341,277 @@ systemctl daemon-reload
 systemctl enable wings >/dev/null 2>&1 || true
 ok "wings.service installed and enabled"
 
-# ================================ STEP 6 =====================================
-step "LOCATION · ${LOCATION_NAME}"
-location_id=""
-LOCATION_ID=$(curl "${CURL_OPTS[@]}" -H "Authorization: Bearer $API_KEY" \
-  -H "Accept: Application/vnd.pterodactyl.v1+json" \
-  "${PANEL_URL}/api/application/locations?per_page=200" 2>/dev/null \
-  | jq -r --arg s "$LOCATION_SHORT" --arg l "$LOCATION_NAME" \
-    '(.data // [])[] | select((.attributes.short|ascii_downcase)==($s|ascii_downcase) or (.attributes.long|ascii_downcase)==($l|ascii_downcase)) | .attributes.id' \
-    2>/dev/null | head -n1 || true)
+# ===================== PANEL BRIDGE (PHP, no API key) ========================
+HELPER="/tmp/kts-panel-$$.php"
+PANEL_JSON_F=$(mktemp)
+cleanup_all() {
+  cleanup_term
+  rm -f "$HELPER" "$PANEL_JSON_F" /tmp/kts-wings-* 2>/dev/null || true
+}
+trap cleanup_all EXIT
 
-if [[ -n "$LOCATION_ID" ]]; then
-  ok "Location already exists: ${LOCATION_NAME} (id ${LOCATION_ID})"
-else
-  spin "Creating location ${LOCATION_NAME}" api POST "/api/application/locations" \
-    "$(jq -nc --arg s "$LOCATION_SHORT" --arg l "$LOCATION_NAME" '{short:$s,long:$l}')" \
-    || die "Location create failed (HTTP $(api_code)): $(api_msg)"
-  LOCATION_ID=$(api_body | jq -r '.attributes.id')
-  ok "Location created: ${LOCATION_NAME} (id ${LOCATION_ID})"
+cat >"$HELPER" <<'PHP'
+<?php
+declare(strict_types=1);
+
+use Pterodactyl\Models\Allocation;
+use Pterodactyl\Models\Location;
+use Pterodactyl\Models\Node;
+use Pterodactyl\Services\Locations\LocationCreationService;
+use Pterodactyl\Services\Nodes\NodeCreationService;
+use Symfony\Component\Yaml\Yaml;
+
+$mode = $argv[1] ?? '';
+$args = json_decode($argv[2] ?? '{}', true);
+if (!is_array($args)) {
+    $args = [];
+}
+// passed explicitly because runuser/sudo do not keep the caller's environment
+$panelDir = (string) ($args['panel_dir'] ?? (getenv('KTS_PANEL_DIR') ?: '/var/www/pterodactyl'));
+
+function result(array $data): void
+{
+    echo json_encode($data, JSON_UNESCAPED_SLASHES), PHP_EOL;
+    exit(empty($data['ok']) ? 1 : 0);
+}
+
+function yaml_for(Node $node): string
+{
+    if (method_exists($node, 'getYamlConfiguration')) {
+        return (string) $node->getYamlConfiguration();
+    }
+    $cfg = $node->getConfiguration();
+    if (is_array($cfg)) {
+        return Yaml::dump($cfg, 4, 2, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
+    }
+    return (string) $cfg;
+}
+
+function port_list(string $spec): array
+{
+    $ports = [];
+    if (preg_match('/^\s*(\d+)\s*-\s*(\d+)\s*$/', $spec, $m)) {
+        $from = max(1024, (int) $m[1]);
+        $to   = min(65535, (int) $m[2]);
+        for ($p = $from; $p <= $to; $p++) {
+            $ports[] = $p;
+        }
+    } elseif (ctype_digit(trim($spec))) {
+        $ports[] = (int) trim($spec);
+    }
+    return $ports;
+}
+
+try {
+    require $panelDir . '/vendor/autoload.php';
+    /** @var \Illuminate\Foundation\Application $app */
+    $app = require $panelDir . '/bootstrap/app.php';
+    $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+
+    if ($mode === 'create') {
+        $locName  = $args['location']['name'] ?? 'KTS';
+        $locShort = $args['location']['short'] ?? 'kts';
+
+        $location = Location::query()
+            ->where('short', $locShort)
+            ->orWhere('long', $locName)
+            ->first();
+        if (!$location) {
+            $location = $app->make(LocationCreationService::class)->handle([
+                'short' => $locShort,
+                'long'  => $locName,
+            ]);
+        }
+
+        $nodeName = (string) ($args['node']['name'] ?? 'KTS-01');
+        $node     = Node::query()->where('name', $nodeName)->first();
+        $created  = false;
+
+        if (!$node) {
+            $node = $app->make(NodeCreationService::class)->handle([
+                'name'               => $nodeName,
+                'description'        => 'Auto-built by KTS installer',
+                'location_id'        => $location->id,
+                'fqdn'               => (string) $args['node']['fqdn'],
+                'scheme'             => (string) ($args['node']['scheme'] ?? 'https'),
+                'behind_proxy'       => (bool) ($args['node']['behind_proxy'] ?? false),
+                'public'             => true,
+                'maintenance_mode'   => false,
+                'memory'             => (int) ($args['node']['memory'] ?? 256000),
+                'memory_overallocate'=> 0,
+                'disk'               => (int) ($args['node']['disk'] ?? 80000),
+                'disk_overallocate'  => 0,
+                'upload_size'        => 1024,
+            ]);
+            $created = true;
+        }
+
+        $added = 0;
+        if ($node->allocations()->count() === 0) {
+            foreach (port_list((string) ($args['ports'] ?? '25565-25600')) as $p) {
+                Allocation::firstOrCreate([
+                    'node_id' => $node->id,
+                    'ip'      => '0.0.0.0',
+                    'port'    => $p,
+                ]);
+                $added++;
+            }
+        }
+
+        $outPath = (string) ($args['config_out'] ?? '');
+        if ($outPath !== '') {
+            file_put_contents($outPath, yaml_for($node) . "\n");
+        }
+
+        result([
+            'ok'           => true,
+            'location'     => ['id' => $location->id, 'long' => $location->long, 'short' => $location->short],
+            'node'         => [
+                'id'      => $node->id,
+                'name'    => $node->name,
+                'fqdn'    => $node->fqdn,
+                'scheme'  => $node->scheme,
+                'memory'  => $node->memory,
+                'disk'    => $node->disk,
+                'behind_proxy' => (bool) $node->behind_proxy,
+            ],
+            'created_node' => $created,
+            'allocations'  => $node->allocations()->count(),
+            'allocations_added' => $added,
+            'config'       => $outPath,
+        ]);
+    }
+
+    if ($mode === 'list') {
+        $rows = Node::query()->orderBy('id')->get(['id', 'name', 'scheme', 'fqdn'])
+            ->map(fn (Node $n) => [
+                'id'     => $n->id,
+                'name'   => $n->name,
+                'scheme' => $n->scheme,
+                'fqdn'   => $n->fqdn,
+            ])->all();
+
+        result(['ok' => true, 'nodes' => $rows]);
+    }
+
+    if ($mode === 'config') {
+        $id   = (int) ($args['node_id'] ?? 0);
+        $node = Node::query()->findOrFail($id);
+        $out  = (string) ($args['config_out'] ?? '');
+        if ($out === '') {
+            result(['ok' => false, 'error' => 'config_out missing']);
+        }
+        file_put_contents($out, yaml_for($node) . "\n");
+        result(['ok' => true, 'node' => ['id' => $node->id, 'name' => $node->name], 'config' => $out]);
+    }
+
+    result(['ok' => false, 'error' => 'unknown mode: ' . $mode]);
+} catch (\Throwable $e) {
+    result(['ok' => false, 'error' => $e->getMessage()]);
+}
+PHP
+chmod 0644 "$HELPER"
+
+panel_php() { # panel_php <mode> <json>  -> JSON lands in $PANEL_JSON_F
+  local mode=$1 payload=$2
+  local cmd=(php -d display_errors=stderr -d error_reporting=E_ALL "$HELPER" "$mode" "$payload")
+  case "$PANEL_RUNNER" in
+    runuser)
+      runuser -u "$PANEL_USER" -- "${cmd[@]}" >"$PANEL_JSON_F" 2>/dev/null
+      ;;
+    sudo)
+      sudo -n -u "$PANEL_USER" -- "${cmd[@]}" >"$PANEL_JSON_F" 2>/dev/null
+      ;;
+    *)
+      "${cmd[@]}" >"$PANEL_JSON_F" 2>/dev/null
+      ;;
+  esac
+}
+
+json_get() { jq -r "$1" "$PANEL_JSON_F" 2>/dev/null; }
+
+# ================================ STEP 5 =====================================
+step "LOCATION · NODE · ALLOCATIONS"
+create_payload=$(jq -nc \
+  --arg ln "$LOCATION_NAME" --arg ls "$LOCATION_SHORT" \
+  --arg nn "$NODE_NAME" --arg fqdn "$NODE_FQDN" --arg scheme "$NODE_SCHEME" \
+  --argjson proxy "$BEHIND_PROXY" --argjson ram "$NODE_RAM" --argjson disk "$NODE_DISK" \
+  --arg ports "$NODE_PORTS" --arg pd "$PANEL_DIR" '{
+    panel_dir: $pd,
+    location: { name: $ln, short: $ls },
+    node: { name: $nn, fqdn: $fqdn, scheme: $scheme, behind_proxy: $proxy,
+            memory: $ram, disk: $disk },
+    ports: $ports
+  }')
+
+if ! spin "Creating ${LOCATION_NAME} + ${NODE_NAME} (${NODE_RAM} MB RAM / ${NODE_DISK} MB disk) and allocations" \
+      panel_php create "$create_payload"; then
+  err=$(json_get '.error')
+  say ""
+  die "Panel said: ${err:-unknown error}"
 fi
-[[ "$LOCATION_ID" =~ ^[0-9]+$ ]] || die "Could not resolve a location id."
 
-# ================================ STEP 7 =====================================
-step "NODE · ${NODE_NAME}"
-node_id=$(curl "${CURL_OPTS[@]}" -H "Authorization: Bearer $API_KEY" \
-  -H "Accept: Application/vnd.pterodactyl.v1+json" \
-  "${PANEL_URL}/api/application/nodes?per_page=200" 2>/dev/null \
-  | jq -r --arg n "$NODE_NAME" '(.data // [])[] | select(.attributes.name==$n) | .attributes.id' \
-    2>/dev/null | head -n1 || true)
+LOC_ID=$(json_get '.location.id')
+NODE_ID=$(json_get '.node.id')
+CREATED=$(json_get '.created_node')
+ALLOCS=$(json_get '.allocations')
+ADDED=$(json_get '.allocations_added')
 
-if [[ -n "$node_id" ]]; then
-  warn "Node ${NODE_NAME} already exists (id ${node_id}) — reusing it."
+ok "Location: $(json_get '.location.long') (id ${LOC_ID}, short $(json_get '.location.short'))"
+if [[ "$CREATED" == "true" ]]; then
+  ok "Node created: ${NODE_NAME} (id ${NODE_ID})"
 else
-  payload=$(jq -nc \
-    --arg name "$NODE_NAME" --argjson loc "$LOCATION_ID" --arg fqdn "$NODE_FQDN" \
-    --arg scheme "$NODE_SCHEME" --argjson proxy "$BEHIND_PROXY" \
-    --argjson ram "$NODE_RAM" --argjson disk "$NODE_DISK" \
-    --argjson dport "$DAEMON_PORT" --argjson sport "$SFTP_PORT" '{
-      name: $name,
-      description: "Auto-built by KTS installer",
-      location_id: $loc,
-      fqdn: $fqdn,
-      scheme: $scheme,
-      behind_proxy: $proxy,
-      public: true,
-      maintenance_mode: false,
-      memory: $ram,
-      memory_overallocate: 0,
-      disk: $disk,
-      disk_overallocate: 0,
-      upload_size: 1024,
-      daemon_listen: $dport,
-      daemon_sftp: $sport,
-      daemon_base: "/var/lib/pterodactyl/volumes"
-    }')
-  spin "Creating node ${NODE_NAME} (${NODE_RAM} MB RAM / ${NODE_DISK} MB disk)" \
-    api POST "/api/application/nodes" "$payload" \
-    || die "Node create failed (HTTP $(api_code)): $(api_msg)"
-  node_id=$(api_body | jq -r '.attributes.id')
-  ok "Node created: ${NODE_NAME} (id ${node_id})"
+  warn "Node ${NODE_NAME} already existed (id ${NODE_ID}) — reused"
 fi
-[[ "$node_id" =~ ^[0-9]+$ ]] || die "Could not resolve a node id."
+ok "Node limits: $(json_get '.node.memory') MB RAM · $(json_get '.node.disk') MB disk · $(json_get '.node.scheme')://$(json_get '.node.fqdn')"
+ok "Allocations on node: ${ALLOCS} (added ${ADDED})"
 
-# ================================ STEP 8 =====================================
-step "ALLOCATIONS · ${NODE_PORTS}"
-alloc_resp=$(curl "${CURL_OPTS[@]}" -H "Authorization: Bearer $API_KEY" \
-  -H "Accept: Application/vnd.pterodactyl.v1+json" \
-  "${PANEL_URL}/api/application/nodes/${node_id}/allocations?per_page=1" 2>/dev/null || echo '{}')
-if printf '%s' "$alloc_resp" | jq -e '(.meta.pagination.total // 0) > 0' >/dev/null 2>&1; then
-  ok "Allocations already present on the node"
-else
-  spin "Creating allocations ${NODE_PORTS}" api POST "/api/application/nodes/${node_id}/allocations" \
-    "$(jq -nc --arg p "$NODE_PORTS" '{ip:"0.0.0.0",ports:[$p],alias:null}')" \
-    || warn "Allocation create returned HTTP $(api_code) — add ports by hand if needed. $(api_msg)"
-  if [[ "$(api_code)" =~ ^2 ]]; then ok "Allocations created: ${NODE_PORTS}"; fi
-fi
+[[ "$NODE_ID" =~ ^[0-9]+$ ]] || die "Panel did not return a node id."
 
 # ------------------------------ NODE FIX -------------------------------------
+install_config() { # install_config <yaml tmp>
+  local src=$1
+  [[ -s "$src" ]] || return 1
+  grep -q '^api:' "$src" || return 1
+  umask 077
+  install -m 0600 "$src" "$CONFIG_DIR/config.yml"
+  return 0
+}
+
 fix_node() { # fix_node <id> <name>
   local id=$1 name=$2
   say ""
   say "  ${B}${MG}NODE FIX${R} ${D}→ ${name} (#${id})${R}"
 
-  spin "Pulling signed wings config from the panel" api GET "/api/application/nodes/${id}/configuration" \
-    || die "Could not fetch the node configuration (HTTP $(api_code)). $(api_msg)"
-  api_body | grep -q '^api:' || die "Panel returned an unexpected config payload: $(api_msg)"
-  umask 077
-  api_body >"${CONFIG_DIR}/config.yml"
-  printf '\n' >>"${CONFIG_DIR}/config.yml"
-  chmod 600 "${CONFIG_DIR}/config.yml"
+  local tmp; tmp=$(mktemp /tmp/kts-wings-XXXXXX); chmod 666 "$tmp"
+  if ! spin "Generating signed wings config from the panel database" \
+        panel_php config "$(jq -nc --argjson id "$id" --arg out "$tmp" --arg pd "$PANEL_DIR" '{panel_dir:$pd, node_id:$id, config_out:$out}')"; then
+    rm -f "$tmp"
+    die "Could not generate the config: $(json_get '.error')"
+  fi
+  if ! install_config "$tmp"; then
+    rm -f "$tmp"
+    die "The panel returned an unexpected config payload."
+  fi
+  rm -f "$tmp"
   ok "config.yml written (${CONFIG_DIR}/config.yml)"
 
-  local yaml_fqdn yaml_port yaml_base
-  yaml_fqdn=$(awk '/^[[:space:]]*host:/{print $2; exit}' "${CONFIG_DIR}/config.yml")
-  yaml_port=$(awk '/^[[:space:]]*port:/{print $2; exit}' "${CONFIG_DIR}/config.yml")
-  yaml_base=$(awk '/^[[:space:]]*data:/{print $2; exit}' "${CONFIG_DIR}/config.yml")
-  if [[ -n "$yaml_fqdn" ]]; then ok "wings will answer on ${yaml_fqdn}:${yaml_port:-$DAEMON_PORT}"; fi
-  if [[ -n "$yaml_base" ]]; then
-    mkdir -p "${yaml_base}/volumes" "${yaml_base}/archives"
-    ok "Data dir ready: ${yaml_base}"
+  local port base ssl_enabled cert
+  port=$(awk '/^[[:space:]]*port:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  base=$(awk '/^[[:space:]]*data:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  ssl_enabled=$(awk '/^[[:space:]]*enabled:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  cert=$(awk '/^[[:space:]]*cert:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  if [[ -n "$port" ]]; then ok "wings will answer on port ${port}"; fi
+  if [[ -n "$base" ]]; then
+    mkdir -p "${base}/volumes" "${base}/archives"
+    ok "Data dir ready: ${base}"
+  fi
+  if [[ "$ssl_enabled" == "true" && -n "$cert" && ! -f "$cert" ]]; then
+    warn "Certificate missing: ${cert}"
+    warn "wings will refuse to start. Use the tunnel/proxy option, or issue a cert with certbot."
   fi
 
-  spin "Repairing Docker (restart + prune dead containers)" bash -c '
+  spin "Repairing Docker (restart + wait until ready)" bash -c '
     systemctl enable --now docker >/dev/null 2>&1
     systemctl restart docker
     for i in $(seq 1 30); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done
@@ -463,57 +623,45 @@ fix_node() { # fix_node <id> <name>
   systemctl daemon-reload
   systemctl reset-failed wings >/dev/null 2>&1 || true
   spin "Restarting wings" systemctl restart wings || {
-    say ""; say "  ${D}Last 20 log lines:${R}"
-    journalctl -u wings -n 20 --no-pager 2>/dev/null | sed 's/^/     /' || true
+    say ""; say "  ${D}Last 25 log lines:${R}"
+    journalctl -u wings -n 25 --no-pager 2>/dev/null | sed 's/^/     /' || true
     die "wings failed to start."
   }
 
-  local port=${yaml_port:-$DAEMON_PORT} up=0
-  printf '  %s' "$D"
+  local up=0
   for _ in $(seq 1 30); do
-    if have ss && ss -ltn 2>/dev/null | grep -q "[:.]${port}[[:space:]]"; then up=1; break; fi
-    if have ss || have netstat; then sleep 1; else up=1; break; fi
+    if have ss && ss -ltn 2>/dev/null | grep -q "[:.]${port:-8080}[[:space:]]"; then up=1; break; fi
+    if have ss; then sleep 1; else up=1; break; fi
     printf '.'
   done
-  printf '%s\n' "$R"
+  printf '\n'
   if [[ $up -eq 1 ]]; then
-    ok "wings is listening on port ${port} · status: $(systemctl is-active wings)"
+    ok "wings is listening on port ${port:-8080} · status: $(systemctl is-active wings)"
   else
-    warn "wings is running but port ${port} was not seen listening yet — check the logs."
+    warn "wings is running but port ${port:-8080} was not seen listening yet — check the logs."
   fi
-
-  local node_state
-  node_state=$(curl "${CURL_OPTS[@]}" -H "Authorization: Bearer $API_KEY" \
-    -H "Accept: Application/vnd.pterodactyl.v1+json" \
-    "${PANEL_URL}/api/application/nodes/${id}?include=allocations" 2>/dev/null \
-    | jq -r '.attributes | "\(.name) · \(.memory) MB RAM · \(.disk) MB disk · \(.fqdn)"' 2>/dev/null || true)
-  if [[ -n "$node_state" ]]; then ok "Panel reports: ${node_state}"; fi
   return 0
 }
 
-fix_node "$node_id" "$NODE_NAME"
+fix_node "$NODE_ID" "$NODE_NAME"
 
-# ================================ STEP 9 =====================================
+# ================================ STEP 6 =====================================
 step "FIX & START"
-mapfile -t node_lines < <(curl "${CURL_OPTS[@]}" -H "Authorization: Bearer $API_KEY" \
-  -H "Accept: Application/vnd.pterodactyl.v1+json" \
-  "${PANEL_URL}/api/application/nodes?per_page=200" 2>/dev/null \
-  | jq -r '(.data // [])[] | "\(.attributes.id)\t\(.attributes.name)\t\(.attributes.scheme)\t\(.attributes.fqdn)"' 2>/dev/null)
-
-if [[ ${#node_lines[@]} -eq 0 ]]; then
-  die "The panel returned no nodes."
+if ! spin "Reading nodes from the panel database" panel_php list "$(jq -nc --arg pd "$PANEL_DIR" '{panel_dir:$pd}')"; then
+  die "Could not read nodes: $(json_get '.error')"
 fi
+
+mapfile -t node_ids < <(jq -r '.nodes[].id' "$PANEL_JSON_F")
+mapfile -t node_names < <(jq -r '.nodes[].name' "$PANEL_JSON_F")
+mapfile -t node_urls < <(jq -r '.nodes[] | "\(.scheme)://\(.fqdn)"' "$PANEL_JSON_F")
+
+[[ ${#node_ids[@]} -gt 0 ]] || die "The panel has no nodes."
 
 say ""
 say "  ${B}Available nodes${R}"
-idx=0
-node_ids=()
-for line in "${node_lines[@]}"; do
-  IFS=$'\t' read -r nid nname nscheme nfqdn <<<"$line"
-  idx=$((idx + 1))
-  node_ids+=("$nid")
-  printf '  [%s%d%s] [%s%s%s] - [%s%s://%s%s]\n' \
-    "$YL" "$idx" "$R" "$CY" "$nname" "$R" "$BL" "$nscheme" "$nfqdn" "$R"
+for i in "${!node_ids[@]}"; do
+  printf '  [%s%d%s] [%s%s%s] - [%s%s%s]\n' \
+    "$YL" "$((i + 1))" "$R" "$CY" "${node_names[$i]}" "$R" "$BL" "${node_urls[$i]}" "$R"
 done
 say ""
 printf '  %s-Enter Number of node to fix and start%s: ' "$B" "$R"
@@ -521,10 +669,10 @@ read -r pick </dev/tty || pick=""
 if [[ ! "$pick" =~ ^[0-9]+$ ]] || ((pick < 1 || pick > ${#node_ids[@]})); then
   die "Not a valid node number."
 fi
-sel_id=${node_ids[$((pick - 1))]}
-sel_name=$(printf '%s' "${node_lines[$((pick - 1))]}" | cut -f2)
+SEL_ID=${node_ids[$((pick - 1))]}
+SEL_NAME=${node_names[$((pick - 1))]}
 
-# Panel fqdn confirmation (same fqdn as before, can be corrected here)
+# panel fqdn — same one as before, confirm or correct
 step "PANEL FQDN (FINAL)"
 final_panel=$(ask "Panel FQDN" "$panel_input")
 final_panel=${final_panel#http://}; final_panel=${final_panel#https://}; final_panel=${final_panel%/}
@@ -536,23 +684,21 @@ else
   ok "Panel URL unchanged: ${PANEL_URL}"
 fi
 
-fix_node "$sel_id" "$sel_name"
+fix_node "$SEL_ID" "$SEL_NAME"
 
 bar 100 "node ready — handing over to live logs"
 
-# ================================ STEP 10 ====================================
+# ================================ STEP 7 =====================================
 step "LIVE LOGS"
-say "  ${D}Node   : ${sel_name} (#${sel_id})${R}"
-say "  ${D}Daemon : $( [[ -f ${CONFIG_DIR}/config.yml ]] && awk '/^[[:space:]]*host:/{print $2; exit}' "${CONFIG_DIR}/config.yml" || echo "$NODE_FQDN")${R}"
+say "  ${D}Node   : ${SEL_NAME} (#${SEL_ID})${R}"
 say "  ${D}Panel  : ${PANEL_URL}${R}"
 say "  ${D}Streaming 'journalctl -u wings -f' — press Ctrl+C to stop.${R}"
 hr
 say ""
 
-trap 'cleanup_term; say ""; say "${D}Logs detached. wings keeps running in the background.${R}"; exit 0' INT TERM
+trap 'cleanup_all; say ""; say "${D}Logs detached. wings keeps running in the background.${R}"; exit 0' INT TERM
 journalctl -u wings -n 40 -f --no-pager -o short-iso \
   | while IFS= read -r logline; do
-      # light colouring so the stream reads nicely
       case "$logline" in
         *level=error* | *ERROR* | *error*) printf '%s%s%s\n' "$RD" "$logline" "$R" ;;
         *level=warn* | *WARN* | *warning*) printf '%s%s%s\n' "$YL" "$logline" "$R" ;;
