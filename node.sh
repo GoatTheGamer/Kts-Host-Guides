@@ -40,7 +40,7 @@ PANEL_DIR="${KTS_PANEL_DIR:-/var/www/pterodactyl}"
 LOCATION_NAME="${KTS_LOCATION:-KTS}"
 LOCATION_SHORT="${KTS_LOCATION_SHORT:-kts}"
 NODE_NAME="${KTS_NODE:-KTS-01}"
-NODE_RAM="${KTS_RAM:-128000}"      # MB  (128000 MB = 128 GB)
+NODE_RAM="${KTS_RAM:-256000}"      # MB  (256000 MB = 250 GB)
 NODE_DISK="${KTS_DISK:-80000}"     # MB
 NODE_PORTS="${KTS_PORTS:-25565-25600}"
 CONFIG_DIR="/etc/pterodactyl"
@@ -516,7 +516,7 @@ wings_dl() {
   rm -rf "$tmp"
 }
 spin "Downloading latest Wings (${WINGS_ARCH})" wings_dl || die "Could not download the Wings binary."
-ok "Wings: $("$WINGS_BIN" --version 2>/dev/null || echo installed)"
+ok "Wings binary installed: ${WINGS_BIN} ($(du -h "$WINGS_BIN" 2>/dev/null | cut -f1))"
 
 cat >/etc/systemd/system/wings.service <<'UNIT'
 [Unit]
@@ -853,7 +853,8 @@ fix_node() { # fix_node <id> <name>
     ok "wings network: ${WINGS_NET_NAME} · ${WINGS_V4_SUBNET} · gateway ${WINGS_V4_GATEWAY}"
   fi
 
-  spin "Verifying the Wings binary" bash -c "install -d /var/run/wings && '$WINGS_BIN' --version" \
+  # wings has no --version flag; --help is the only safe way to prove it runs
+  spin "Verifying the Wings binary" bash -c "install -d /var/run/wings && test -x '$WINGS_BIN' && '$WINGS_BIN' --help >/dev/null 2>&1" \
     || die "Wings binary is missing or broken."
 
   systemctl daemon-reload
