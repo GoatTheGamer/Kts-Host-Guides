@@ -203,8 +203,11 @@ valid_admin_pass() {
 
 gen_db_pass() {
   local p=''
+  # Read a fixed slice of /dev/urandom each round instead of streaming the
+  # infinite device into `head`, which closes the pipe early and makes tr
+  # abort with "tr: write error: Broken pipe".
   while [[ ${#p} -lt 32 ]]; do
-    p+=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)
+    p+=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9')
   done
   printf '%s' "${p:0:32}"
 }
@@ -699,7 +702,7 @@ main() {
 
   banner
   dim "Supported: Debian 12 (Bookworm) · Ubuntu 24.04 LTS"
-  dim "VPS: 2+ vCPU · 2 GB RAM min (4 GB recommended) · 10 GB+ SSD"
+  dim "VPS: 2+ vCPU · 2 GB RAM min (4 GB recommended) · 10+ GB SSD"
   printf '\n'
 
   wizard
