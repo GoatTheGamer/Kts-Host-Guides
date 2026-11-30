@@ -9,9 +9,10 @@
 #  What it does, in order:
 #    1. Animated banner + pre-flight (finds the panel install, php, jq, docker)
 #    2. Asks for the NODE fqdn
-#    3. Asks whether the tunnel / DNS is already created (y/N) - y continues
-#    4. y/N to proceed
-#    5. Installs Wings + Docker FIRST
+#    3. Assumes the tunnel / DNS for the node exists (no prompt for it)
+#    4. Asks ONE y/N: is wings behind a proxy/tunnel?  (default: no = https)
+#    5. Installs Wings + Docker FIRST, then generates a 10-year self-signed
+#       certificate in /etc/certs (fullchain.pem + privkey.pem) for wings' TLS
 #    6. Creates location "KTS" directly in the panel database
 #    7. Creates node "KTS-01"  (RAM 256000 MB, DISK 80000 MB)
 #    8. Creates allocations 25565-25600
@@ -29,7 +30,7 @@
 #
 #  Overrides:
 #      KTS_PANEL_DIR=/var/www/pterodactyl KTS_RAM=256000 KTS_DISK=80000
-#      KTS_PORTS=25565-25600 KTS_NO_ANIM=1
+#      KTS_PORTS=25565-25600 KTS_CERT_DIR=/etc/certs KTS_NO_ANIM=1
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -50,11 +51,11 @@ ANIM="${KTS_NO_ANIM:-0}"
 # ------------------------------- COLOURS -------------------------------------
 if [[ -t 1 ]]; then
   R=$'\033[0m'; B=$'\033[1m'; D=$'\033[2m'
-  CY=$'\033[38;5;51m'; MG=$'\033[38;5;201m'; GR=$'\033[38;5;46m'
-  YL=$'\033[38;5;226m'; RD=$'\033[38;5;196m'; BL=$'\033[38;5;39m'
-  OR=$'\033[38;5;214m'; PK=$'\033[38;5;213m'
+  NB=$'\033[38;5;27m'; BL=$'\033[38;5;39m'; IB=$'\033[38;5;75m'
+  CY=$'\033[38;5;51m'; GR=$'\033[38;5;46m'
+  YL=$'\033[38;5;226m'; RD=$'\033[38;5;196m'
 else
-  R=""; B=""; D=""; CY=""; MG=""; GR=""; YL=""; RD=""; BL=""; OR=""; PK=""
+  R=""; B=""; D=""; NB=""; BL=""; IB=""; CY=""; GR=""; YL=""; RD=""
 fi
 
 cleanup_term() { tput cnorm 2>/dev/null || true; }
@@ -70,8 +71,8 @@ hr() { printf '%s\n' "${D}──────────────────
 
 step() {
   say ""
-  printf '%s▌%s %s%s%s\n' "$MG" "$R" "$B" "$*" "$R"
-  printf '%s▌%s\n' "$MG" "$R"
+  printf '%s▌%s %s%s%s\n' "$BL" "$R" "$IB$B" "$*" "$R"
+  printf '%s▌%s\n' "$BL" "$R"
 }
 
 # ------------------------- PREMIUM ANIMATION BITS ----------------------------
@@ -84,13 +85,13 @@ banner() {
     '  ██║  ██╗   ██║   ███████║'
     '  ╚═╝  ╚═╝   ╚═╝   ╚══════╝'
   )
-  local grad=("$CY" "$BL" "$MG" "$PK" "$OR" "$YL")
+  local grad=("$NB" "$BL" "$IB" "$CY" "$IB" "$BL")
   say ""
   for i in "${!lines[@]}"; do
     printf '%s%s%s\n' "${grad[$((i % ${#grad[@]}))]}" "${lines[$i]}" "$R"
     [[ "$ANIM" == "1" ]] || sleep 0.05
   done
-  printf '  %s%sNODE BUILDER · panel-local · wings · auto-fix · live logs%s\n' "$D" "$B" "$R"
+  printf '  %s%sNODE BUILDER%s %s· panel-local · wings · tls · auto-fix · live logs%s\n' "$IB" "$B" "$R" "$D" "$R"
   hr
 }
 
@@ -143,20 +144,34 @@ need_root() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-ask() {
-  local prompt=$1 def=${2:-} ans
-  if [[ -n "$def" ]]; then
-    printf '%s%s%s %s[%s]%s: ' "$B" "$prompt" "$R" "$D" "$def" "$R"
-  else
-    printf '%s%s%s: ' "$B" "$prompt" "$R"
-  fi
+# Prompt UI:  TITLE / example line / >> cursor
+# Everything except the answer goes to stderr, so "var=$(ask ...)" stays clean.
+_prompt_head() { # <title> <example> <default label>
+  local title=$1 example=${2:-} def=${3:-}
+  {
+    printf '\n  %s%s%s\n' "$BL$B" "$title" "$R"
+    if [[ -n "$example" ]]; then
+      printf '  %s%s%s\n' "$D" "$example" "$R"
+    fi
+    if [[ -n "$def" ]]; then
+      printf '  %s%senter = %s%s\n' "$D" "$IB" "$def" "$R"
+    fi
+  } >&2
+}
+
+ask() { # ask <title> <example> [default]
+  local title=$1 example=${2:-} def=${3:-} ans
+  _prompt_head "$title" "$example" "$def"
+  printf '  %s%s>>%s ' "$BL$B" "$BL$B" "$R" >&2
   read -r ans </dev/tty || ans=""
   printf '%s' "${ans:-$def}"
 }
 
-confirm() {
-  local prompt=$1 def=${2:-n} ans
-  printf '%s%s%s [%s]: ' "$B" "$prompt" "$R" "$([[ $def == y ]] && echo 'Y/n' || echo 'y/N')"
+confirm() { # confirm <title> <question> [default]
+  local title=$1 question=${2:-} def=${3:-n} ans hint
+  if [[ $def == y ]]; then hint='Y/n'; else hint='y/N'; fi
+  _prompt_head "$title" "$question" ""
+  printf '  %s%s>>%s %s[%s]%s ' "$BL$B" "$BL$B" "$R" "$D" "$hint" "$R" >&2
   read -r ans </dev/tty || ans=""
   ans=${ans:-$def}
   [[ ${ans,,} == y || ${ans,,} == yes ]]
@@ -169,6 +184,25 @@ install_pkg() {
   else return 1; fi
 }
 
+# --------------------------------- TLS ---------------------------------------
+CERT_DIR="${KTS_CERT_DIR:-/etc/certs}"
+CERT_KEY="$CERT_DIR/privkey.pem"
+CERT_FULLCHAIN="$CERT_DIR/fullchain.pem"
+
+make_selfsigned_cert() {
+  mkdir -p "$CERT_DIR" || return 1
+  (
+    cd "$CERT_DIR" || exit 1
+    openssl req -new -newkey rsa:4096 -days 3650 -nodes -x509 \
+      -subj "/C=NA/ST=NA/L=NA/O=NA/CN=Generic SSL Certificate" \
+      -keyout privkey.pem \
+      -out fullchain.pem
+  ) >/dev/null 2>&1 || return 1
+  chmod 600 "$CERT_KEY" 2>/dev/null || true
+  chmod 644 "$CERT_FULLCHAIN" 2>/dev/null || true
+  [[ -s "$CERT_KEY" && -s "$CERT_FULLCHAIN" ]]
+}
+
 # ================================ STEP 0 =====================================
 banner
 typewriter "  ${D}Panel-local mode: no API key. Reading the panel database directly.${R}"
@@ -178,9 +212,12 @@ need_root
 export DEBIAN_FRONTEND=noninteractive
 
 step "PRE-FLIGHT"
-spin "Installing required tools (jq, ca-certificates, curl, tar)" install_pkg jq ca-certificates curl tar || true
+spin "Installing required tools (jq, openssl, ca-certificates, curl, tar)" \
+  install_pkg jq openssl ca-certificates curl tar || true
 have jq || die "jq is missing and could not be installed."
+have openssl || die "openssl is missing and could not be installed."
 ok "jq $(jq --version)"
+ok "openssl $(openssl version 2>/dev/null | awk '{print $2}')"
 
 # find the panel
 if [[ -f "$PANEL_DIR/artisan" ]]; then
@@ -192,7 +229,7 @@ else
   done
 fi
 if [[ ! -f "$PANEL_DIR/artisan" ]]; then
-  alt=$(ask "Full path to the panel folder" "/var/www/pterodactyl")
+  alt=$(ask "PANEL DIRECTORY" "Full path to the panel folder" "/var/www/pterodactyl")
   PANEL_DIR=${alt%/}
   [[ -f "$PANEL_DIR/artisan" ]] || die "No panel (artisan) at $PANEL_DIR"
 fi
@@ -217,17 +254,17 @@ fi
 
 # ================================ STEP 1 =====================================
 step "PANEL DETAILS"
-panel_input=$(ask "Panel FQDN (e.g. panel.example.com)" "${PANEL_ENV_URL:-}")
+panel_input=$(ask "PANEL FQDN" "e.g. panel.example.com" "${PANEL_ENV_URL:-}")
 [[ -n "$panel_input" ]] || die "Panel FQDN is required."
 panel_input=${panel_input#http://}; panel_input=${panel_input#https://}; panel_input=${panel_input%/}
 PANEL_SCHEME="https"
-if confirm "Is the panel served over plain http (no SSL)?" n; then PANEL_SCHEME="http"; fi
+if confirm "PANEL PROTOCOL" "Is the panel served over plain http (no SSL)?" n; then PANEL_SCHEME="http"; fi
 PANEL_URL="${PANEL_SCHEME}://${panel_input}"
 ok "Panel URL: ${CY}${PANEL_URL}${R}"
 
 # ================================ STEP 2 =====================================
 step "NODE DETAILS"
-NODE_FQDN=$(ask "Node FQDN (e.g. node.example.com)" "")
+NODE_FQDN=$(ask "NODE FQDN" "e.g. wings.example.com" "")
 NODE_FQDN=${NODE_FQDN#http://}; NODE_FQDN=${NODE_FQDN#https://}; NODE_FQDN=${NODE_FQDN%/}
 [[ -n "$NODE_FQDN" ]] || die "Node FQDN is required."
 
@@ -241,28 +278,21 @@ say "    ports    : ${CY}${NODE_PORTS}${R}"
 say "    database : ${CY}${PANEL_DIR}${R}"
 
 # ================================ STEP 3 =====================================
-step "TUNNEL / DNS CHECK"
-say "  ${D}The tunnel or DNS record for ${NODE_FQDN} must already point"
-say "  at this machine before the node can be reached.${R}"
-if ! confirm "Have you created the tunnel / DNS for ${NODE_FQDN} ?" n; then
-  say ""
-  warn "Nothing was changed. Create the tunnel / DNS first, then run me again."
-  exit 0
-fi
-ok "Tunnel / DNS confirmed."
+step "DNS / PROXY"
+ok "DNS for ${NODE_FQDN} is assumed to point at this machine."
 
 BEHIND_PROXY=false
 NODE_SCHEME="https"
-if confirm "Is wings running behind that proxy/tunnel (Cloudflare etc.)?" y; then
+if confirm "PROXY MODE" "Is wings behind a proxy/tunnel (Cloudflare etc.)?" n; then
   BEHIND_PROXY=true
   NODE_SCHEME="http"
-  ok "Node will be registered as behind_proxy (tunnel terminates SSL)."
+  ok "Node registered behind_proxy (the tunnel terminates SSL)."
 else
-  ok "Node will be registered as direct https (needs a real certificate)."
+  ok "Node registered as direct https — a self-signed certificate will be created."
 fi
 
 say ""
-if ! confirm "Proceed with creation now?" y; then
+if ! confirm "CREATE NODE" "Proceed with creation now?" y; then
   warn "Cancelled. Nothing was changed."
   exit 0
 fi
@@ -516,6 +546,13 @@ systemctl daemon-reload
 systemctl enable wings >/dev/null 2>&1 || true
 ok "wings.service installed and enabled"
 
+# --------------------------- TLS CERTIFICATE --------------------------------
+step "TLS CERTIFICATE"
+spin "Generating a 10-year self-signed certificate in ${CERT_DIR}" make_selfsigned_cert \
+  || die "openssl could not create the certificate in ${CERT_DIR}"
+ok "fullchain : ${CERT_FULLCHAIN}"
+ok "privkey   : ${CERT_KEY}"
+
 # ===================== PANEL BRIDGE (PHP, no API key) ========================
 HELPER="/tmp/kts-panel-$$.php"
 PANEL_JSON_F=$(mktemp)
@@ -753,10 +790,25 @@ install_config() { # install_config <yaml tmp>
   return 0
 }
 
+# the panel signs the config with letsencrypt paths; use the self-signed pair
+point_ssl_at_selfsigned() {
+  local cfg="$CONFIG_DIR/config.yml" tmp
+  [[ -f "$cfg" ]] || return 1
+  tmp=$(mktemp)
+  sed -E \
+    -e "s|^([[:space:]]*)cert:.*|\1cert: ${CERT_FULLCHAIN}|" \
+    -e "s|^([[:space:]]*)key:.*|\1key: ${CERT_KEY}|" \
+    "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
+  umask 077
+  install -m 0600 "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  return 0
+}
+
 fix_node() { # fix_node <id> <name>
   local id=$1 name=$2
   say ""
-  say "  ${B}${MG}NODE FIX${R} ${D}→ ${name} (#${id})${R}"
+  say "  ${IB}${B}NODE FIX${R} ${D}→ ${name} (#${id})${R}"
 
   local tmp; tmp=$(mktemp /tmp/kts-wings-XXXXXX); chmod 666 "$tmp"
   if ! spin "Generating signed wings config from the panel database" \
@@ -771,19 +823,23 @@ fix_node() { # fix_node <id> <name>
   rm -f "$tmp"
   ok "config.yml written (${CONFIG_DIR}/config.yml)"
 
-  local port base ssl_enabled cert
+  local port base ssl_enabled
   port=$(awk '/^[[:space:]]*port:/{print $2; exit}' "$CONFIG_DIR/config.yml")
   base=$(awk '/^[[:space:]]*data:/{print $2; exit}' "$CONFIG_DIR/config.yml")
   ssl_enabled=$(awk '/^[[:space:]]*enabled:/{print $2; exit}' "$CONFIG_DIR/config.yml")
-  cert=$(awk '/^[[:space:]]*cert:/{print $2; exit}' "$CONFIG_DIR/config.yml")
   if [[ -n "$port" ]]; then ok "wings will answer on port ${port}"; fi
   if [[ -n "$base" ]]; then
     mkdir -p "${base}/volumes" "${base}/archives"
     ok "Data dir ready: ${base}"
   fi
-  if [[ "$ssl_enabled" == "true" && -n "$cert" && ! -f "$cert" ]]; then
-    warn "Certificate missing: ${cert}"
-    warn "wings will refuse to start. Use the tunnel/proxy option, or issue a cert with certbot."
+  if [[ "$ssl_enabled" == "true" ]]; then
+    if [[ ! -s "$CERT_FULLCHAIN" || ! -s "$CERT_KEY" ]]; then
+      make_selfsigned_cert || die "Could not create the certificate in ${CERT_DIR}"
+    fi
+    point_ssl_at_selfsigned || warn "Could not point the ssl block at ${CERT_DIR}"
+    ok "TLS: ${CERT_FULLCHAIN} + ${CERT_KEY}"
+  else
+    ok "TLS: disabled on this node (proxy mode)"
   fi
 
   say "  ${D}Repairing Docker networking (address pools + stale networks)…${R}"
@@ -859,7 +915,7 @@ SEL_NAME=${node_names[$((pick - 1))]}
 
 # panel fqdn — same one as before, confirm or correct
 step "PANEL FQDN (FINAL)"
-final_panel=$(ask "Panel FQDN" "$panel_input")
+final_panel=$(ask "PANEL FQDN (FINAL)" "e.g. panel.example.com" "$panel_input")
 final_panel=${final_panel#http://}; final_panel=${final_panel#https://}; final_panel=${final_panel%/}
 if [[ "$final_panel" != "$panel_input" ]]; then
   panel_input="$final_panel"
