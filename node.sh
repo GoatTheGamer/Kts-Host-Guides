@@ -11,7 +11,7 @@
 #     KTS_PANEL_URL=https://panel.example.com
 #     KTS_ANIM=0            disable animation
 #     KTS_NEW_CERT=1        force a new certificate
-#     KTS_ACME=0            never try Let's Encrypt
+#     KTS_LIVE_LOG=0        skip the 12s live log view at the end
 #     KTS_FORCE_WINGS=1     re-download the wings binary
 # ======================================================================
 set -o pipefail
@@ -690,7 +690,7 @@ UNIT
 }
 
 # ---------------------------------------------------------------------
-#  Step 5 — TLS certificate (Let's Encrypt when possible, else self-signed)
+#  Step 5 — TLS certificate (always self-signed, trusted on this machine)
 # ---------------------------------------------------------------------
 kts_certs() {
   mkdir -p "$CERT_DIR"
@@ -714,41 +714,19 @@ kts_certs() {
     [[ -f $CERT_FILE ]] && cp -a "$CERT_FILE" "${CERT_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
     [[ -f $KEY_FILE ]] && cp -a "$KEY_FILE" "${KEY_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
 
-    local got=0
-    if [[ ${KTS_ACME:-1} != 0 ]] && ! ss -ltnH 'sport = :80' 2>/dev/null | grep -q .; then
-      local le="$HOME/.acme.sh"
-      echo "Port 80 is free — trying a trusted Let's Encrypt certificate"
-      if [[ ! -x $le/acme.sh ]]; then
-        curl -fsSL https://get.acme.sh | sh -s "email=admin@${NODE_FQDN#*.}" >/dev/null 2>&1 || true
-      fi
-      if [[ -x $le/acme.sh ]]; then
-        if timeout 180 "$le/acme.sh" --issue -d "$NODE_FQDN" --standalone --keylength ec-256 \
-             >/tmp/kts-acme.log 2>&1; then
-          if "$le/acme.sh" --install-cert -d "$NODE_FQDN" \
-               --key-file "$KEY_FILE" --fullchain-file "$CERT_FILE" \
-               --reloadcmd "systemctl restart wings || true" >/dev/null 2>&1; then
-            got=1
-            echo "Issued a Let's Encrypt certificate for $NODE_FQDN"
-          fi
-        else
-          echo "Let's Encrypt did not issue a certificate (see /tmp/kts-acme.log)"
-        fi
-      fi
-    fi
+    echo "Creating a self-signed certificate for $NODE_FQDN (wings TLS)"
+    openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -sha256 \
+      -keyout "$KEY_FILE" -out "$CERT_FILE" \
+      -subj "/C=IN/O=KTS Host/CN=${NODE_FQDN}" \
+      -addext "subjectAltName=DNS:${NODE_FQDN}" >/dev/null 2>&1 \
+      || { echo "ERROR: certificate generation failed."; return 1; }
+    echo "Created a self-signed certificate for $NODE_FQDN"
 
-    if [[ $got -eq 0 ]]; then
-      openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -sha256 \
-        -keyout "$KEY_FILE" -out "$CERT_FILE" \
-        -subj "/C=IN/O=KTS Host/CN=${NODE_FQDN}" \
-        -addext "subjectAltName=DNS:${NODE_FQDN}" >/dev/null 2>&1 \
-        || { echo "ERROR: certificate generation failed."; return 1; }
-      echo "Created a self-signed certificate for $NODE_FQDN"
+    # make local tools trust it (fixes "verify error 18" on this machine)
+    cp -f "$CERT_FILE" /usr/local/share/ca-certificates/kts-wings.crt
+    update-ca-certificates >/dev/null 2>&1 || true
+    echo "Added the certificate to the system trust store"
 
-      # make local tools trust it (fixes "verify error 18" on this machine)
-      cp -f "$CERT_FILE" /usr/local/share/ca-certificates/kts-wings.crt
-      update-ca-certificates >/dev/null 2>&1 || true
-      echo "Added the certificate to the system trust store"
-    fi
     chmod 600 "$KEY_FILE"
     chmod 644 "$CERT_FILE"
   fi
@@ -1061,6 +1039,8 @@ kts_verify() {
       echo "OK   certificate is trusted by this machine's store"
     else
       echo "WARN self-signed (added to the local trust store; the panel may still warn)"
+      echo "     Panel on another server: copy $CERT_FILE to its /usr/local/share/ca-certificates/"
+      echo "     and run update-ca-certificates there, or front Wings with a tunnel + real certificate."
     fi
     openssl x509 -in "$CERT_FILE" -noout -issuer 2>/dev/null || true
   fi
@@ -1125,14 +1105,20 @@ show_logs() {
   systemctl is-active wings 2>/dev/null | sed 's/^/      /' || printf '      unknown\n'
   printf '  %slistening ports%s\n' "$C_DIM" "$C_RESET"
   ss -ltnp 2>/dev/null | grep -E ':(8080|2022)\b' | sed 's/^/      /' || printf '      none\n'
-  printf '  %swings.log (last 15)%s\n' "$C_DIM" "$C_RESET"
+  printf '  %swings.log (last 40)%s\n' "$C_DIM" "$C_RESET"
   if [[ -f $WINGS_LOG ]]; then
-    tail -n 15 "$WINGS_LOG" 2>/dev/null | sed 's/^/      /'
+    tail -n 40 "$WINGS_LOG" 2>/dev/null | sed 's/^/      /'
   else
     printf '      %s not found\n' "$WINGS_LOG"
   fi
-  printf '  %sjournalctl (last 15)%s\n' "$C_DIM" "$C_RESET"
-  journalctl -u wings -n 15 --no-pager 2>/dev/null | sed 's/^/      /' || printf '      unavailable\n'
+  printf '  %sjournalctl (last 40)%s\n' "$C_DIM" "$C_RESET"
+  journalctl -u wings -n 40 --no-pager 2>/dev/null | sed 's/^/      /' || printf '      unavailable\n'
+
+  if [[ ${KTS_LIVE_LOG:-1} != 0 ]]; then
+    printf '  %slive log — following for 12s%s\n' "$C_DIM" "$C_RESET"
+    timeout 12 journalctl -u wings -f --no-pager 2>/dev/null | sed 's/^/      /' || true
+    printf '  %s(live view ended)%s\n' "$C_DIM" "$C_RESET"
+  fi
   printf '  %s%s%s\n\n' "$C_NAVY" "$RULE" "$C_RESET"
 }
 
