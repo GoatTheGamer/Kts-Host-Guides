@@ -158,7 +158,7 @@ SYSTEMD_OFFLINE=1 apt install neofetch -y' 1; }
 step_docker()    { run_step "install Docker (vfs storage)" \
   'apt update && apt install -y docker.io && mkdir -p /etc/docker && printf '\''{\n  "storage-driver": "vfs"\n}\n'\'' > /etc/docker/daemon.json && systemctl enable docker && systemctl restart docker'; }
 
-step_fastfetch() { run_step "install fastfetch" 'apt install fastfetch -y'; }
+step_fastfetch() { run_step "install fastfetch" 'bash <(curl -fsSL https://raw.githubusercontent.com/hopingboyz/linux/main/fastfetch.sh)'; }
 step_curl()      { run_step "install curl"      'apt install curl -y'; }
 step_sudo()      { run_step "install sudo"      'apt install sudo -y'; }
 step_nano()      { run_step "install nano"      'apt install nano -y'; }
