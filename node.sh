@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # ======================================================================
-#   KTS HOST  —  NODE FROM SCRATCH
+#   KTS HOST  —  NODE FROM SCRATCH  ·  PREMIUM
 #   Builds a complete Wings node and its panel location + node.
 #
 #   Run as root:   sudo bash node-fix.sh
-#   The script asks ONE thing: the node FQDN.
+#   The script asks TWO things: the panel FQDN and the node FQDN.
+#
+#   If the Pterodactyl panel lives on this same machine, the location
+#   and the node are created directly in the panel — no API answer,
+#   no API key, no waiting on curl.
 #
 #   Optional (no prompts, env only):
-#     KTS_API_KEY=ptla_…    panel Application API key
-#     KTS_PANEL_URL=https://panel.example.com
+#     KTS_PANEL_URL=https://panel.example.com   pre-fill the panel FQDN
+#     KTS_API_KEY=ptla_…    only used when the panel is NOT on this box
 #     KTS_ANIM=0            disable animation
 #     KTS_NEW_CERT=1        force a new certificate
 #     KTS_LIVE_LOG=0        skip the 12s live log view at the end
@@ -23,8 +27,8 @@ IS_TTY=0
 [[ -t 1 ]] && IS_TTY=1
 
 C_RESET=''; C_DIM=''; C_BOLD=''; C_UND=''
-C_ICE=''; C_BL=''; C_CY=''; C_DEEP=''; C_NAVY=''
-C_GR=''; C_RD=''; C_YL=''
+C_ICE=''; C_BL=''; C_CY=''; C_DEEP=''; C_NAVY=''; C_MID=''
+C_GR=''; C_RD=''; C_YL=''; C_PLUM=''
 if [[ $IS_TTY -eq 1 ]]; then
   C_RESET=$'\033[0m'
   C_DIM=$'\033[2;38;5;110m'
@@ -33,12 +37,17 @@ if [[ $IS_TTY -eq 1 ]]; then
   C_ICE=$'\033[38;5;195m'
   C_BL=$'\033[38;5;75m'
   C_CY=$'\033[38;5;45m'
+  C_MID=$'\033[38;5;111m'
   C_DEEP=$'\033[38;5;33m'
   C_NAVY=$'\033[38;5;27m'
+  C_PLUM=$'\033[38;5;63m'
   C_GR=$'\033[38;5;48m'
   C_RD=$'\033[38;5;203m'
   C_YL=$'\033[38;5;221m'
 fi
+
+# gradient ramp used by grad()
+GRAD=( "$C_ICE" "$C_ICE" "$C_BL" "$C_MID" "$C_BL" "$C_CY" "$C_DEEP" "$C_PLUM" "$C_NAVY" )
 
 ANIM=0
 case "${KTS_ANIM:-auto}" in
@@ -53,6 +62,7 @@ FAILED=()
 START_ALL=$SECONDS
 CUR_T0=$SECONDS
 RULE='──────────────────────────────────────────────────────────────────'
+BOX_W=62
 
 # ---------------------------------------------------------------------
 #  Fixed node recipe (same as the old node)
@@ -81,6 +91,8 @@ PANEL_FQDN=''
 API_URL=''
 API_KEY=''
 PANEL_SOURCE=''
+PANEL_DIR=''
+PANEL_MODE='remote'
 KEY_SOURCE='none'
 NODE_NEW_CERT=0
 [[ ${KTS_NEW_CERT:-0} == 1 ]] && NODE_NEW_CERT=1
@@ -88,28 +100,15 @@ NODE_ID=''
 LOC_ID=''
 
 # ---------------------------------------------------------------------
-#  Banner
+#  Premium text helpers
 # ---------------------------------------------------------------------
-banner() {
-  local lines=(
-    '  ██╗  ██╗████████╗███████╗    ██╗  ██╗ ██████╗ ███████╗████████╗'
-    '  ██║ ██╔╝╚══██╔══╝██╔════╝    ██║  ██║██╔═══██╗██╔════╝╚══██╔══╝'
-    '  █████╔╝    ██║   ███████╗    ███████║██║   ██║███████╗   ██║   '
-    '  ██╔═██╗    ██║   ╚════██║    ██╔══██║██║   ██║╚════██║   ██║   '
-    '  ██║  ██╗   ██║   ███████║    ██║  ██║╚██████╔╝███████║   ██║   '
-    '  ╚═╝  ╚═╝   ╚═╝   ╚══════╝    ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   '
-  )
-  local shading=( $'\033[38;5;195m' $'\033[38;5;117m' $'\033[38;5;75m' $'\033[38;5;69m' $'\033[38;5;39m' $'\033[38;5;27m' )
-  local i
-  printf '\n'
-  for i in "${!lines[@]}"; do
-    printf '%s%s%s\n' "${shading[$i]}" "${lines[$i]}" "$C_RESET"
-    [[ $ANIM -eq 1 ]] && sleep 0.05
+grad() { # grad <text> [offset] — per-character blue gradient
+  local s=$1 off=${2:-0} i n=${#GRAD[@]} out=''
+  if [[ $IS_TTY -eq 0 ]]; then printf '%s' "$s"; return 0; fi
+  for ((i = 0; i < ${#s}; i++)); do
+    out+="${GRAD[$(((i + off) % n))]}${s:$i:1}"
   done
-  printf '\n'
-  typewriter "  NODE FROM SCRATCH  ·  location · node · docker · wings · tls · health"
-  printf '  %s%s%s\n' "$C_NAVY" "$RULE" "$C_RESET"
-  printf '  %sOne question (node FQDN). Everything else is detected and applied.%s\n' "$C_DIM" "$C_RESET"
+  printf '%s%s' "$out" "$C_RESET"
 }
 
 typewriter() {
@@ -118,7 +117,7 @@ typewriter() {
     printf '  %s' "$C_ICE"
     for ((i = 0; i < ${#text}; i++)); do
       printf '%s' "${text:$i:1}"
-      sleep 0.008
+      sleep 0.007
     done
     printf '%s\n' "$C_RESET"
   else
@@ -126,34 +125,114 @@ typewriter() {
   fi
 }
 
+grad_rule() { grad "$RULE" "${1:-0}"; }
+
+# rounded box
+box_top() { printf '  %s╭%s╮%s\n' "$C_DEEP" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 2)" "$C_RESET"; }
+box_bot() { printf '  %s╰%s╯%s\n' "$C_DEEP" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 2)" "$C_RESET"; }
+box_blank() { printf '  %s│%s%*s%s│%s\n' "$C_DEEP" "$C_RESET" "$BOX_W" '' "$C_DEEP" "$C_RESET"; }
+
+box_kv() { # box_kv <label> <value>
+  local k=$1 v=$2 inner=$BOX_W vmax pad
+  vmax=$((inner - 16))
+  (( ${#v} > vmax )) && v="${v:0:vmax}"
+  pad=$((inner - 16 - ${#v}))
+  (( pad < 0 )) && pad=0
+  printf '  %s│%s %s%-14.14s%s %s%s%s%*s%s│%s\n' \
+    "$C_DEEP" "$C_RESET" "$C_DIM" "$k" "$C_RESET" \
+    "$C_ICE" "$v" "$C_RESET" "$pad" '' "$C_DEEP" "$C_RESET"
+}
+
+box_text() { # box_text <colored-string> <plain-length>
+  local s=$1 len=$2 pad
+  pad=$((BOX_W - 1 - len))
+  (( pad < 0 )) && pad=0
+  printf '  %s│%s %s%*s%s│%s\n' "$C_DEEP" "$C_RESET" "$s" "$pad" '' "$C_DEEP" "$C_RESET"
+}
+
+box_title() { # box_title <text>
+  local t=$1 pad
+  pad=$((BOX_W - 1 - ${#t}))
+  (( pad < 0 )) && pad=0
+  printf '  %s│%s %s%*s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$t" 1)" "$pad" '' "$C_DEEP" "$C_RESET"
+}
+
+# ---------------------------------------------------------------------
+#  Banner — animated gradient sweep
+# ---------------------------------------------------------------------
+banner() {
+  local lines=(
+    '██╗  ██╗████████╗███████╗    ██╗  ██╗ ██████╗ ███████╗████████╗'
+    '██║ ██╔╝╚══██╔══╝██╔════╝    ██║  ██║██╔═══██╗██╔════╝╚══██╔══╝'
+    '█████╔╝    ██║   ███████╗    ███████║██║   ██║███████╗   ██║   '
+    '██╔═██╗    ██║   ╚════██║    ██╔══██║██║   ██║╚════██║   ██║   '
+    '██║  ██╗   ██║   ███████║    ██║  ██║╚██████╔╝███████║   ██║   '
+    '╚═╝  ╚═╝   ╚═╝   ╚══════╝    ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   '
+  )
+  local frames=1 f i
+  [[ $ANIM -eq 1 ]] && frames=4
+
+  printf '\n'
+  for ((f = 0; f < frames; f++)); do
+    [[ $f -gt 0 ]] && printf '\033[6A'
+    for i in "${!lines[@]}"; do
+      printf '  %s\n' "$(grad "${lines[$i]}" $((f * 5 + i)))"
+    done
+    [[ $ANIM -eq 1 ]] && sleep 0.07
+  done
+  printf '\n'
+  printf '  %s\n' "$(grad "$(printf '═%.0s' $(seq 1 64))" 3)"
+  typewriter 'NODE FROM SCRATCH  ·  location · node · docker · wings · tls · health'
+  printf '  %s\n\n' "$(grad "$RULE" 1)"
+  printf '  %sTwo answers — panel FQDN and node FQDN — then it is fully automatic.%s\n' "$C_DIM" "$C_RESET"
+  printf '  %sPanel on this machine? It is created straight from the panel files.%s\n' "$C_DIM" "$C_RESET"
+}
+
 # ---------------------------------------------------------------------
 #  Progress
 # ---------------------------------------------------------------------
 progress_bar() {
-  local done=$1 total=$2 width=32 filled k out=''
+  local done=$1 total=$2 width=30 filled k out=''
   filled=$(( done * width / total ))
   for ((k = 0; k < width; k++)); do
     if (( k < filled )); then out+='▓'; else out+='░'; fi
   done
-  printf '  %s%s%s %s%d/%d%s' "$C_BL" "$out" "$C_RESET" "$C_DIM" "$done" "$total" "$C_RESET"
+  printf '  %s%s%s %s%3d%%%s %s%d/%d%s' \
+    "$C_BL" "$out" "$C_RESET" \
+    "$C_DIM" "$((done * 100 / total))" "$C_RESET" \
+    "$C_DIM" "$done" "$total" "$C_RESET"
+}
+
+step_head() {
+  local title=$1 pct=$(( (STEP_NO - 1) * 100 / TOTAL_STEPS ))
+  printf '\n  %s◆%s %s%02d%s%s/%s%02d%s  %s%s%s  %s%d%%%s\n' \
+    "$C_CY" "$C_RESET" \
+    "$C_ICE" "$STEP_NO" "$C_DIM" "$C_RESET" "$C_DIM" "$TOTAL_STEPS" "$C_RESET" \
+    "$C_BOLD" "$title" "$C_RESET" "$C_DIM" "$pct" "$C_RESET"
+  printf '  %s\n' "$(grad "$RULE" $((STEP_NO * 3)))"
 }
 
 spinner() {
   local pid=$1 label=$2
   local frames=( '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏' )
-  local w=22 seg=5 i=0 pos=0 k bar
+  local w=20 seg=6 i=0 pos=0 k bar
   while kill -0 "$pid" 2>/dev/null; do
     bar=''
     for ((k = 0; k < w; k++)); do
-      if (( ((k - pos + w) % w) < seg )); then bar+='█'; else bar+='░'; fi
+      if (( ((k - pos + w) % w) < seg )); then
+        bar+="${C_ICE}▰"
+      else
+        bar+="${C_NAVY}▱"
+      fi
     done
-    printf '\r  %s%s%s %-30.30s %s%s%s %s%2ss%s' \
-      "$C_CY" "${frames[$i]}" "$C_RESET" "$label" \
-      "$C_BL" "$bar" "$C_RESET" \
+    printf '\r  %s%s%s %s%-28.28s%s %s%s%s %s%3ss%s' \
+      "$C_CY" "${frames[$i]}" "$C_RESET" \
+      "$C_MID" "$label" "$C_RESET" \
+      "$bar" "$C_RESET" \
       "$C_DIM" "$((SECONDS - CUR_T0))" "$C_RESET"
     i=$(( (i + 1) % 10 ))
     pos=$(( (pos + 1) % w ))
-    sleep 0.09
+    sleep 0.08
   done
   printf '\r\033[K'
 }
@@ -164,10 +243,8 @@ run_step() {
   STEP_NO=$((STEP_NO + 1))
   log=$(mktemp)
 
-  printf '\n'
   progress_bar $((STEP_NO - 1)) "$TOTAL_STEPS"
-  printf '\n  %s▸ [%d/%d]%s %s%s%s\n' \
-    "$C_BL" "$STEP_NO" "$TOTAL_STEPS" "$C_RESET" "$C_BOLD" "$title" "$C_RESET"
+  step_head "$title"
 
   CUR_T0=$SECONDS
   ( eval "$cmd" ) >"$log" 2>&1 &
@@ -183,14 +260,14 @@ run_step() {
   dur=$((SECONDS - CUR_T0))
 
   if [[ $rc -eq 0 ]]; then
-    printf '  %s✔ done%s %s(%ss)%s\n' "$C_GR" "$C_RESET" "$C_DIM" "$dur" "$C_RESET"
+    printf '  %s✔%s %scomplete%s %s· %ss%s\n' "$C_GR" "$C_RESET" "$C_GR" "$C_RESET" "$C_DIM" "$dur" "$C_RESET"
     while IFS= read -r line; do
-      printf '      %s%s%s\n' "$C_DIM" "$line" "$C_RESET"
+      printf '    %s│%s %s%s%s\n' "$C_NAVY" "$C_RESET" "$C_DIM" "$line" "$C_RESET"
     done < "$log"
   else
-    printf '  %s✘ failed%s %s(exit %d, %ss)%s\n' "$C_RD" "$C_RESET" "$C_DIM" "$rc" "$dur" "$C_RESET"
+    printf '  %s✘%s %sfailed%s %s· exit %d · %ss%s\n' "$C_RD" "$C_RESET" "$C_RD" "$C_RESET" "$C_DIM" "$rc" "$dur" "$C_RESET"
     while IFS= read -r line; do
-      printf '      %s%s%s\n' "$C_RD" "$line" "$C_RESET"
+      printf '    %s│%s %s%s%s\n' "$C_RD" "$C_RESET" "$C_RD" "$line" "$C_RESET"
     done < <(tail -n 40 "$log")
     FAILED+=("$title (exit $rc)")
     rm -f "$log"
@@ -200,42 +277,81 @@ run_step() {
 }
 
 kv() {
-  printf '      %s%-14s%s %s%s%s\n' "$C_DIM" "$1" "$C_RESET" "$C_ICE" "$2" "$C_RESET"
+  printf '    %s%-14s%s %s%s%s\n' "$C_DIM" "$1" "$C_RESET" "$C_ICE" "$2" "$C_RESET"
+}
+
+note() {
+  printf '    %s· %s%s\n' "$C_YL" "$1" "$C_RESET"
 }
 
 # ---------------------------------------------------------------------
-#  The only question
+#  The two questions
 # ---------------------------------------------------------------------
-ask_host() {
-  local label=$1 v
+clean_fqdn() {
+  local v=$1
+  v="${v#http://}"; v="${v#https://}"; v="${v%%/*}"
+  v="${v,,}"; v="${v// /}"
+  printf '%s' "$v"
+}
+
+valid_fqdn() { [[ $1 =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
+
+ask_fqdn() { # ask_fqdn <label> [default]
+  local label=$1 def=${2:-} v hint=''
+  [[ -n $def ]] && hint=" ${C_DIM}[${def}]${C_RESET}"
   while :; do
-    printf '  %s❯%s %s%s%s%s: ' "$C_CY" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" "$C_DIM" >&2
+    printf '  %s❯%s %s%s%s%s: ' \
+      "$C_CY" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" "$hint" >&2
     printf '%s' "$C_RESET" >&2
     if ! IFS= read -r v; then
       printf '\n  %sNo input received, aborting.%s\n\n' "$C_RD" "$C_RESET" >&2
       exit 1
     fi
-    v="${v#http://}"; v="${v#https://}"; v="${v%%/*}"
-    v="${v,,}"; v="${v// /}"
-    [[ -z "$v" ]] && { printf '  %sA FQDN is required.%s\n' "$C_RD" "$C_RESET" >&2; continue; }
-    if [[ $v =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; then
+    v=$(clean_fqdn "$v")
+    [[ -z $v && -n $def ]] && v=$def
+    if [[ -z $v ]]; then
+      printf '  %sA domain is required (e.g. panel.example.com).%s\n' "$C_RD" "$C_RESET" >&2
+      continue
+    fi
+    if valid_fqdn "$v"; then
       printf '%s' "$v"
       return 0
     fi
-    printf '  %sInvalid FQDN "%s" — use a name like node.example.com%s\n' "$C_RD" "$v" "$C_RESET" >&2
+    printf '  %sInvalid "%s" — use a name like node.example.com%s\n' "$C_RD" "$v" "$C_RESET" >&2
   done
 }
 
 wizard() {
-  printf '\n\n  %s%sNODE FQDN%s %s·%s %sthe only question%s\n' \
-    "$C_BOLD" "$C_ICE" "$C_RESET" "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
-  printf '  %s%s%s\n' "$C_NAVY" "$RULE" "$C_RESET"
-  NODE_FQDN=$(ask_host "Node FQDN")
-  printf '  %s✔%s node %s%s%s\n' "$C_GR" "$C_RESET" "$C_ICE" "$NODE_FQDN" "$C_RESET"
+  local guess='' bar
+
+  bar=$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 3)
+  printf '\n  %s╭%s╮%s\n' "$C_DEEP" "$bar" "$C_RESET"
+  box_title '◆  SETUP  ·  two answers, then fully automatic'
+  box_kv 'Pass' '01 panel  →  02 node'
+
+  printf '  %s├%s┤%s\n' "$C_DEEP" "$bar" "$C_RESET"
+  box_kv '01  panel' 'Where does the panel live?'
+
+  # a local panel usually already knows its own public address
+  if [[ -f /var/www/pterodactyl/.env ]] && grep -q '^APP_URL=' /var/www/pterodactyl/.env; then
+    guess=$(clean_fqdn "$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env \
+      | cut -d= -f2- | tr -d '"' | tr -d "'" | tr -d ' ')")
+  fi
+  [[ -n ${KTS_PANEL_URL:-} ]] && guess=$(clean_fqdn "$KTS_PANEL_URL")
+
+  PANEL_FQDN=$(ask_fqdn '     panel fqdn' "$guess")
+  printf '     %s✔%s %s%s%s\n' "$C_GR" "$C_RESET" "$C_ICE" "$PANEL_FQDN" "$C_RESET"
+
+  printf '  %s├%s┤%s\n' "$C_DEEP" "$bar" "$C_RESET"
+  box_kv '02  node' 'Which domain is this node?'
+  NODE_FQDN=$(ask_fqdn '     node fqdn')
+  printf '     %s✔%s %s%s%s\n' "$C_GR" "$C_RESET" "$C_ICE" "$NODE_FQDN" "$C_RESET"
+
+  printf '  %s╰%s╯%s\n' "$C_DEEP" "$bar" "$C_RESET"
 }
 
 # ---------------------------------------------------------------------
-#  Auto-detection — panel URL, API key, mode
+#  Panel helpers
 # ---------------------------------------------------------------------
 norm_url() {
   local u=$1
@@ -260,99 +376,236 @@ panel_status() {
   printf '%s' "${code:-000}"
 }
 
-# Every address the panel could live at, most likely first, each host once
-panel_candidates() {
-  local seen=' ' h tmp
-  _kts_add() {
-    local u=$1
-    [[ -z $u ]] && return 0
-    u=$(url_host "$u")
-    [[ -z $u ]] && return 0
-    [[ $seen == *"|$u|"* ]] && return 0
-    seen+="|$u|"
-    printf 'https://%s\n' "$u"
-  }
-
-  [[ -n ${KTS_PANEL_URL:-} ]] && _kts_add "$KTS_PANEL_URL"
-
-  # an old wings config often points at this very node — that is not the panel
-  if [[ -f $CFG ]] && grep -q '^remote:' "$CFG"; then
-    tmp=$(grep -m1 '^remote:' "$CFG" | sed -E "s/^remote:[[:space:]]*//; s/[\"']//g")
-    [[ $(url_host "$tmp") != "$NODE_FQDN" ]] && _kts_add "$tmp"
-  fi
-
-  if [[ -f /var/www/pterodactyl/.env ]] && grep -q '^APP_URL=' /var/www/pterodactyl/.env; then
-    tmp=$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env | cut -d= -f2- \
-          | tr -d '"' | tr -d "'" | tr -d ' ')
-    _kts_add "$tmp"
-  fi
-
-  local base=${NODE_FQDN#*.}
-  _kts_add "$base"
-  _kts_add "panel.$base"
-  _kts_add "ptero.$base"
-  [[ $base == *.* ]] && _kts_add "${base#*.}"
-  _kts_add "$NODE_FQDN"
-}
-
-# Find the panel by asking each candidate; 200 wins, an auth error still proves it is a panel
-detect_panel() {
-  local scheme u code first=''
-  for scheme in https http; do
-    while IFS= read -r u; do
-      [[ -z $u ]] && continue
-      u="$scheme://$(url_host "$u")"
-      code=$(panel_status "$u")
-      case "$code" in
-        200|201) API_URL=$u; PANEL_SOURCE="auto-detected ($scheme)"; return 0 ;;
-        401|403|404) [[ -z $first ]] && first="$u|$code" ;;
-      esac
-    done < <(panel_candidates)
+# The Pterodactyl installation on this machine, if there is one
+find_panel_dir() {
+  local d
+  for d in /var/www/pterodactyl /var/www/ptero /srv/pterodactyl /opt/pterodactyl /var/www/html /home/pterodactyl/panel; do
+    [[ -f $d/artisan && -f $d/vendor/autoload.php ]] && { printf '%s' "$d"; return 0; }
   done
-  if [[ -n $first ]]; then
-    API_URL=${first%|*}; PANEL_SOURCE="found (HTTP ${first##*|})"
-    return 0
-  fi
+  for d in /var/www/*/artisan /var/www/*/*/artisan /srv/*/artisan; do
+    [[ -f $d ]] || continue
+    d=${d%/artisan}
+    [[ -f $d/vendor/autoload.php ]] && { printf '%s' "$d"; return 0; }
+  done
   return 1
 }
 
-# Only used when nothing answered — one question, Enter keeps the best guess
-ask_panel_url() {
-  local tries=0 u h cand code
-  printf '\n  %s%s!%s %sNo panel answered automatically.%s\n' \
-    "$C_BOLD" "$C_YL" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
-  printf '  %sTried: %s%s\n' "$C_DIM" "$(panel_candidates | tr '\n' ' ')" "$C_RESET" >&2
-  while (( tries < 3 )); do
-    tries=$((tries + 1))
-    printf '  %s❯%s %sPanel URL%s %s(e.g. https://panel.example.com — Enter keeps %s)%s: ' \
-      "$C_CY" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$(url_host "$API_URL")" "$C_RESET" >&2
-    if ! IFS= read -r u; then printf '\n' >&2; break; fi
-    [[ -z $u ]] && break
-    h=$(url_host "$u")
-    [[ -z $h ]] && continue
-    for cand in "https://$h" "http://$h"; do
-      code=$(panel_status "$cand")
-      case "$code" in
-        200|201) API_URL=$cand; PANEL_FQDN=$h; PANEL_SOURCE='entered by you'; return 0 ;;
-        401|403) API_URL=$cand; PANEL_FQDN=$h; PANEL_SOURCE="entered by you (HTTP $code)"; return 0 ;;
-      esac
-    done
-    printf '  %s%s did not answer the panel API — check the address%s\n' "$C_RD" "$h" "$C_RESET" >&2
+php_bin() {
+  local p
+  for p in php php8.4 php8.3 php8.2 php8.1 php8.0 php7.4; do
+    command -v "$p" >/dev/null 2>&1 && { printf '%s' "$p"; return 0; }
   done
-  printf '  %sContinuing with %s%s\n' "$C_DIM" "$API_URL" "$C_RESET" >&2
+  return 1
 }
 
+# ---------------------------------------------------------------------
+#  Local panel: create location + node + config.yml with the panel's own code
+# ---------------------------------------------------------------------
+local_panel_create() {
+  local dir=$PANEL_DIR php script out state
+  php=$(php_bin) || { echo "ERROR: php is not available on this machine."; return 1; }
+  [[ -f $dir/artisan ]] || { echo "ERROR: no Pterodactyl installation at $dir."; return 1; }
+
+  mkdir -p /etc/pterodactyl "$CERT_DIR"
+  if [[ -f $CFG ]]; then
+    local bak="${CFG}.backup-$(date +%Y%m%d-%H%M%S)"
+    cp -a "$CFG" "$bak"
+    echo "Backup: $bak"
+  fi
+
+  script=$(mktemp /tmp/kts-panel-XXXXXX.php)
+  cat >"$script" <<'PHP'
+<?php
+$args = array_slice($argv, 1, 15);
+if (count($args) < 15) { fwrite(STDERR, "missing arguments\n"); exit(2); }
+list($dir, $fqdn, $remote, $name, $desc, $mem, $disk, $upload, $sftp, $daemon, $cert, $key, $locShort, $locLong, $cfgPath) = $args;
+
+if (!is_file($dir . '/vendor/autoload.php')) { fwrite(STDERR, "panel not found at $dir\n"); exit(3); }
+
+require $dir . '/vendor/autoload.php';
+$app = require $dir . '/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+
+function kts_has(string $col): bool
+{
+    try {
+        return Illuminate\Support\Facades\Schema::hasColumn('nodes', $col);
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+function kts_service_config($app, $node)
+{
+    $classes = [
+        'App\Services\Nodes\NodeConfigurationService',
+        'Pterodactyl\Services\Nodes\NodeConfigurationService',
+        'App\Services\Nodes\NodeCreationService',
+    ];
+    foreach ($classes as $cls) {
+        if (!class_exists($cls)) {
+            continue;
+        }
+        try {
+            $svc = $app->make($cls);
+        } catch (Throwable $e) {
+            continue;
+        }
+        foreach (['handle', '__invoke', 'getConfiguration'] as $m) {
+            if (!method_exists($svc, $m)) {
+                continue;
+            }
+            try {
+                $out = $svc->$m($node);
+                if (is_array($out) && !empty($out)) {
+                    return $out;
+                }
+            } catch (Throwable $e) {
+                // try the next method
+            }
+        }
+    }
+    return null;
+}
+
+$loc = App\Models\Location::where('short', $locShort)->first();
+if (!$loc) {
+    $loc = App\Models\Location::create(['short' => $locShort, 'long' => $locLong]);
+    echo "created location {$loc->short} (id {$loc->id})\n";
+} else {
+    echo "using location {$loc->short} (id {$loc->id})\n";
+}
+
+$node = App\Models\Node::where('fqdn', $fqdn)->first();
+$new = false;
+if (!$node) {
+    $new = true;
+    $node = new App\Models\Node();
+    $node->uuid = (string) Illuminate\Support\Str::uuid();
+    if (kts_has('daemon_token')) {
+        $node->daemon_token = Illuminate\Support\Str::random(64);
+    }
+    if (kts_has('daemon_token_id')) {
+        $node->daemon_token_id = Illuminate\Support\Str::random(16);
+    }
+}
+
+$node->name = $name;
+if (kts_has('description')) {
+    $node->description = $desc;
+}
+$node->location_id = $loc->id;
+$node->fqdn = $fqdn;
+$node->scheme = 'https';
+if (kts_has('behind_proxy')) {
+    $node->behind_proxy = true;
+}
+if (kts_has('public')) {
+    $node->public = true;
+}
+if (kts_has('maintenance_mode')) {
+    $node->maintenance_mode = false;
+}
+$node->memory = (int) $mem;
+if (kts_has('memory_overallocate')) {
+    $node->memory_overallocate = 0;
+}
+$node->disk = (int) $disk;
+if (kts_has('disk_overallocate')) {
+    $node->disk_overallocate = 0;
+}
+if (kts_has('upload_size')) {
+    $node->upload_size = (int) $upload;
+}
+$node->daemon_sftp = (int) $sftp;
+$node->daemon_listen = (int) $daemon;
+$node->save();
+echo ($new ? "created node" : "updated node") . " {$node->name} (id {$node->id}) fqdn {$node->fqdn}\n";
+
+$config = kts_service_config($app, $node);
+if (!is_array($config) || empty($config)) {
+    $config = [
+        'debug' => false,
+        'uuid' => $node->uuid,
+        'token' => (string) $node->daemon_token,
+        'api' => [
+            'host' => '0.0.0.0',
+            'port' => (int) $daemon,
+            'ssl' => ['enabled' => true, 'cert' => $cert, 'key' => $key],
+            'disable_remote_download' => false,
+        ],
+        'system' => [
+            'data' => '/var/lib/pterodactyl/volumes',
+            'sftp' => ['bind_port' => (int) $sftp],
+        ],
+        'allowed_mounts' => [],
+        'remote' => $remote,
+    ];
+    if (kts_has('daemon_token_id') && !empty($node->daemon_token_id)) {
+        $config = [
+            'debug' => false,
+            'uuid' => $node->uuid,
+            'token_id' => $node->daemon_token_id,
+        ] + $config;
+    }
+    echo "wings config built from the node record\n";
+} else {
+    echo "wings config built by the panel\n";
+}
+
+if (empty($config['uuid']) || empty($config['token'])) {
+    fwrite(STDERR, "the panel did not return a usable node token\n");
+    exit(4);
+}
+
+@mkdir(dirname($cfgPath), 0755, true);
+file_put_contents($cfgPath, Symfony\Component\Yaml\Yaml::dump($config, 12, 2));
+@chmod($cfgPath, 0600);
+
+echo "config written: $cfgPath\n";
+echo "KTS_STATE={$loc->id}:{$node->id}\n";
+PHP
+
+  out=$( cd "$dir" && "$php" "$script" \
+    "$dir" "$NODE_FQDN" "https://$PANEL_FQDN" "$NODE_NAME" "$NODE_DESC" \
+    "$NODE_MEMORY_MB" "$NODE_DISK_MB" "$NODE_UPLOAD_MB" "$NODE_SFTP_PORT" \
+    "$NODE_DAEMON_PORT" "$CERT_FILE" "$KEY_FILE" "$LOC_SHORT" "$LOC_LONG" "$CFG" 2>&1 )
+  rm -f "$script"
+
+  state=$(printf '%s\n' "$out" | grep -m1 '^KTS_STATE=')
+  if [[ -z $state ]]; then
+    printf '%s\n' "$out" | tail -n 25
+    echo "ERROR: the local panel could not create the node."
+    return 1
+  fi
+
+  LOC_ID=${state#KTS_STATE=}
+  LOC_ID=${LOC_ID%%:*}
+  NODE_ID=${state##*:}
+  printf 'NODE_ID=%s\nLOC_ID=%s\n' "$NODE_ID" "$LOC_ID" > "$STATE_FILE"
+
+  printf '%s\n' "$out" | grep -v '^KTS_STATE='
+  grep -qE '^(uuid|token):' "$CFG" && echo "node token present in $CFG"
+  echo "panel node: name=$NODE_NAME fqdn=$NODE_FQDN port=$NODE_DAEMON_PORT memory=128G disk=70G"
+}
+
+# ---------------------------------------------------------------------
+#  Remote panel fallback (API)
+# ---------------------------------------------------------------------
 ensure_api_key() {
   [[ -n $API_KEY ]] && return 0
-  local p='/var/www/pterodactyl' script
+  local p='' script
+  p=$(find_panel_dir 2>/dev/null) || p=''
+  [[ -z $p ]] && return 1
   [[ -f $p/artisan && -f $p/vendor/autoload.php ]] || return 1
   command -v php >/dev/null 2>&1 || return 1
 
-  script=$(mktemp)
+  script=$(mktemp /tmp/kts-key-XXXXXX.php)
   cat >"$script" <<'PHP'
 <?php
-require '/var/www/pterodactyl/vendor/autoload.php';
-$app = require '/var/www/pterodactyl/bootstrap/app.php';
+$dir = $argv[1];
+require $dir . '/vendor/autoload.php';
+$app = require $dir . '/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 $user = App\Models\User::where('root_admin', 1)->first();
 if (!$user) { fwrite(STDERR, "no root admin\n"); exit(1); }
@@ -368,7 +621,7 @@ $key = App\Models\ApiKey::create([
 echo $key->identifier . $token;
 PHP
 
-  API_KEY=$( cd "$p" && php "$script" 2>/dev/null | tr -d '\r\n' )
+  API_KEY=$( cd "$p" && php "$script" "$p" 2>/dev/null | tr -d '\r\n' )
   rm -f "$script"
   [[ ${#API_KEY} -gt 30 ]] || { API_KEY=''; return 1; }
 
@@ -379,24 +632,167 @@ PHP
   return 0
 }
 
+api_call() { # api_call METHOD PATH [BODY]
+  local m=$1 p=$2 b=${3:-}
+  if [[ -n $b ]]; then
+    curl -fsS --max-time 25 -X "$m" \
+      -H "Authorization: Bearer $API_KEY" -H 'Accept: application/json' \
+      -H 'Content-Type: application/json' -d "$b" "$API_URL$p"
+  else
+    curl -fsS --max-time 25 -X "$m" \
+      -H "Authorization: Bearer $API_KEY" -H 'Accept: application/json' "$API_URL$p"
+  fi
+}
+
+json_ids() { # json_ids <fqdn>  -> node id matching the FQDN
+  python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+want = sys.argv[1].lower()
+for n in d.get("data", []):
+    a = n.get("attributes", {})
+    if str(a.get("fqdn", "")).lower() == want:
+        print(a.get("id"))
+        break
+' "$1"
+}
+
+api_panel_node() {
+  if [[ -z $API_KEY ]]; then
+    echo "No panel Application API key and no local panel installation."
+    if [[ -f $CFG ]]; then
+      echo "Existing $CFG is kept — the node will not be re-created."
+      return 0
+    fi
+    echo "Create the node in the panel, paste its config to $CFG and re-run."
+    echo "Panel values: name=$NODE_NAME fqdn=$NODE_FQDN daemon=$NODE_DAEMON_PORT sftp=$NODE_SFTP_PORT"
+    echo "              upload=${NODE_UPLOAD_MB}MB memory=${NODE_MEMORY_MB}MB disk=${NODE_DISK_MB}MB"
+    echo "              description=\"$NODE_DESC\""
+    echo "To automate it: export KTS_API_KEY=ptla_… and run again."
+    return 0
+  fi
+
+  local nodes id locs loc_id body
+
+  nodes=$(api_call GET '/api/application/nodes?per_page=100') || {
+    echo "ERROR: the panel API at $API_URL did not answer (HTTP $(panel_status "$API_URL"))."
+    echo "       If the panel opens in your browser, give the script its real address:"
+    echo "       KTS_PANEL_URL=https://panel.example.com KTS_API_KEY=ptla_... bash node-fix.sh"
+    return 1
+  }
+  id=$(printf '%s' "$nodes" | json_ids "$NODE_FQDN")
+
+  # ---- location ------------------------------------------------------
+  locs=$(api_call GET '/api/application/locations?per_page=100' 2>/dev/null) || locs=''
+  loc_id=$(printf '%s' "$locs" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for x in d.get("data", []):
+    a = x.get("attributes", {})
+    if str(a.get("short", "")).upper() == "KTS":
+        print(a.get("id")); break
+')
+
+  if [[ -z $loc_id ]]; then
+    loc_id=$(api_call POST '/api/application/locations' \
+      "{\"short\":\"$LOC_SHORT\",\"long\":\"$LOC_LONG\"}" \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["attributes"]["id"])' 2>/dev/null) || loc_id=''
+    [[ -n $loc_id ]] && echo "Created location $LOC_SHORT — $LOC_LONG (id $loc_id)"
+  else
+    echo "Using location id $loc_id"
+  fi
+
+  if [[ -z $loc_id ]]; then
+    echo "ERROR: could not create or find a location."
+    return 1
+  fi
+
+  # ---- node ----------------------------------------------------------
+  if [[ -n $id ]]; then
+    echo "Node $NODE_FQDN already exists in the panel (id $id) — updating it"
+  else
+    body=$(printf '{"name":"%s","location_id":%s,"fqdn":"%s","scheme":"https","behind_proxy":true,"maintenance_mode":false,"memory":%s,"memory_overallocate":0,"disk":%s,"disk_overallocate":0,"upload_size":%s,"daemon_sftp":%s,"daemon_listen":%s}' \
+      "$NODE_NAME" "$loc_id" "$NODE_FQDN" "$NODE_MEMORY_MB" "$NODE_DISK_MB" \
+      "$NODE_UPLOAD_MB" "$NODE_SFTP_PORT" "$NODE_DAEMON_PORT")
+    id=$(api_call POST '/api/application/nodes' "$body" \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["attributes"]["id"])' 2>/dev/null) || id=''
+    [[ -z $id ]] && { echo "ERROR: the panel rejected the node creation."; return 1; }
+    echo "Created node $NODE_NAME (id $id) on location $loc_id"
+  fi
+
+  api_call PATCH "/api/application/nodes/$id" \
+    "{\"name\":\"$NODE_NAME\",\"fqdn\":\"$NODE_FQDN\",\"description\":\"$NODE_DESC\",\"memory\":$NODE_MEMORY_MB,\"disk\":$NODE_DISK_MB,\"daemon_sftp\":$NODE_SFTP_PORT,\"daemon_listen\":$NODE_DAEMON_PORT,\"upload_size\":$NODE_UPLOAD_MB,\"maintenance_mode\":false,\"behind_proxy\":true}" \
+    >/dev/null 2>&1 || echo "Note: settings update returned a warning (values are already set)."
+
+  # ---- config.yml straight from the panel ----------------------------
+  mkdir -p /etc/pterodactyl
+  if [[ -f $CFG ]]; then
+    local bak="${CFG}.backup-$(date +%Y%m%d-%H%M%S)"
+    cp -a "$CFG" "$bak"
+    echo "Backup: $bak"
+  fi
+  if curl -fsS --max-time 25 -H "Authorization: Bearer $API_KEY" \
+      "$API_URL/api/application/nodes/$id/configuration" -o "$CFG"; then
+    if grep -qE '^(uuid|token):' "$CFG"; then
+      chmod 600 "$CFG"
+      echo "Downloaded config.yml for node $id (token included)"
+    else
+      echo "ERROR: the panel returned something that is not a Wings config."
+      return 1
+    fi
+  else
+    echo "ERROR: could not download the node configuration."
+    return 1
+  fi
+
+  printf 'NODE_ID=%s\nLOC_ID=%s\n' "$id" "$loc_id" > "$STATE_FILE"
+  echo "Panel node: name=$NODE_NAME fqdn=$NODE_FQDN port=$NODE_DAEMON_PORT memory=128G disk=70G"
+}
+
+kts_panel_node() {
+  if [[ $PANEL_MODE == local ]]; then
+    if local_panel_create; then
+      return 0
+    fi
+    echo "Local creation did not finish — falling back to the panel API."
+    [[ -z $API_KEY ]] && return 1
+  fi
+  api_panel_node
+}
+
+# ---------------------------------------------------------------------
+#  Detection — where is the panel, is it here, do we need a key
+# ---------------------------------------------------------------------
 autodetect() {
   local f k
 
-  # ---- panel URL: try every likely address, keep the one that answers ----
-  if detect_panel; then
-    :
-  elif [[ -f /var/www/pterodactyl/.env ]] && grep -q '^APP_URL=' /var/www/pterodactyl/.env; then
-    API_URL=$(norm_url "$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env | cut -d= -f2- \
-              | tr -d '"' | tr -d "'" | tr -d ' ')")
-    PANEL_SOURCE='local panel .env (not reachable from here)'
+  PANEL_DIR=$(find_panel_dir 2>/dev/null) || PANEL_DIR=''
+
+  # ---- panel URL: exactly what was typed, nothing guessed -------------
+  if [[ -n $PANEL_FQDN ]]; then
+    API_URL="https://$PANEL_FQDN"
+    PANEL_SOURCE='given by you'
   else
-    local rest=${NODE_FQDN#*.}
-    if [[ $rest == *.* ]]; then API_URL="https://$rest"; else API_URL="https://$NODE_FQDN"; fi
-    PANEL_SOURCE='derived from the node FQDN (not verified)'
+    API_URL=''
+    PANEL_SOURCE='not given'
   fi
   PANEL_FQDN=$(url_host "$API_URL")
 
-  # ---- API key -------------------------------------------------------
+  # ---- is the panel on this machine? ---------------------------------
+  if [[ -n $PANEL_DIR ]]; then
+    PANEL_MODE='local'
+    PANEL_SOURCE="$PANEL_SOURCE — panel on this machine ($PANEL_DIR)"
+  else
+    PANEL_MODE='remote'
+  fi
+
+  # ---- API key (only needed when the panel is elsewhere) -------------
   API_KEY=${KTS_API_KEY:-${PANEL_API_KEY:-}}
   [[ -n $API_KEY ]] && KEY_SOURCE='environment'
   if [[ -z $API_KEY ]]; then
@@ -407,39 +803,43 @@ autodetect() {
       fi
     done
   fi
-  [[ -z $API_KEY ]] && ensure_api_key >/dev/null 2>&1 || true
-  [[ -z $KEY_SOURCE ]] && KEY_SOURCE='none'
-
-  # ---- is this really the panel? -------------------------------------
-  if [[ -n $API_KEY ]]; then
-    k=$(panel_status "$API_URL")
-    case "$k" in
-      200|201) PANEL_SOURCE="$PANEL_SOURCE — API verified" ;;
-      401|403) PANEL_SOURCE="$PANEL_SOURCE — reachable, key rejected" ;;
-      *)       [[ ${KTS_NO_PROMPT:-0} == 1 ]] || ask_panel_url ;;
-    esac
+  if [[ -z $API_KEY && $PANEL_MODE != local ]]; then
+    ensure_api_key >/dev/null 2>&1 || true
   fi
+  [[ -z $KEY_SOURCE ]] && KEY_SOURCE='none'
 }
 
 show_plan() {
-  local mode='fresh build' cert='create'
+  local mode='fresh build' cert='create' keyrow
   [[ -x $WINGS_BIN || -f $CFG ]] && mode='repair + rebuild'
   [[ -f $CERT_FILE && -f $KEY_FILE && $NODE_NEW_CERT -eq 0 ]] && cert='keep existing'
 
-  printf '\n  %s%sDETECTED%s\n' "$C_BOLD" "$C_ICE" "$C_RESET"
-  printf '  %s%s%s\n' "$C_NAVY" "$RULE" "$C_RESET"
-  kv "Node FQDN" "$NODE_FQDN"
-  kv "Panel" "$API_URL ($PANEL_SOURCE)"
-  kv "API key" "$([[ -n $API_KEY ]] && echo "ready — $KEY_SOURCE" || echo 'not found — manual node creation')"
-  kv "Mode" "$mode"
-  kv "Node name" "$NODE_NAME"
-  kv "Location" "$LOC_SHORT — $LOC_LONG"
-  kv "Daemon port" "$NODE_DAEMON_PORT → wings $WINGS_PORT"
-  kv "SFTP port" "$NODE_SFTP_PORT"
-  kv "Upload" "${NODE_UPLOAD_MB} MB"
-  kv "RAM / disk" "128 GB / 70 GB"
-  kv "TLS" "$CERT_FILE ($cert)"
-  printf '  %s%s%s\n\n' "$C_NAVY" "$RULE" "$C_RESET"
+  if [[ $PANEL_MODE == local ]]; then
+    keyrow='not needed — created from the panel files'
+  elif [[ -n $API_KEY ]]; then
+    keyrow="ready — $KEY_SOURCE"
+  else
+    keyrow='not found — manual node creation'
+  fi
+
+  printf '\n'
+  box_top
+  box_title 'DETECTED · PLAN'
+  printf '  %s│%s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 5)" "$C_RESET"
+  box_kv 'Panel'      "$PANEL_FQDN"
+  box_kv 'Panel mode' "$([[ $PANEL_MODE == local ]] && echo "local — node created on this machine" || echo 'remote — panel API')"
+  box_kv 'API key'    "$keyrow"
+  box_kv 'Node FQDN'  "$NODE_FQDN"
+  box_kv 'Node name'  "$NODE_NAME"
+  box_kv 'Location'   "$LOC_SHORT — $LOC_LONG"
+  box_kv 'Daemon'     "port $NODE_DAEMON_PORT → wings $WINGS_PORT"
+  box_kv 'SFTP'       "port $NODE_SFTP_PORT"
+  box_kv 'Upload'     "${NODE_UPLOAD_MB} MB"
+  box_kv 'RAM / disk' '128 GB / 70 GB'
+  box_kv 'TLS'        "self-signed ($cert)"
+  box_kv 'Mode'       "$mode"
+  box_bot
+  printf '\n'
 }
 
 # ---------------------------------------------------------------------
@@ -453,6 +853,7 @@ kts_preflight() {
   echo "Memory  : $(awk '/MemTotal/{printf "%.1f GB", $2/1024/1024}' /proc/meminfo 2>/dev/null)"
   echo "Disk /  : $(df -h / | awk 'NR==2{print $4" free of "$2}')"
   echo "IPv4    : $(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo "Panel   : $PANEL_FQDN ($PANEL_MODE${PANEL_DIR:+ · $PANEL_DIR})"
 
   if [[ -x $WINGS_BIN ]]; then
     echo "Wings   : installed — $(timeout 8 "$WINGS_BIN" --version 2>/dev/null | head -n1)"
@@ -464,7 +865,7 @@ kts_preflight() {
     echo "Config  : $CFG present (backed up before changes)"
     grep -m1 '^remote:' "$CFG" 2>/dev/null || true
   else
-    echo "Config  : will be downloaded from the panel"
+    echo "Config  : will be created for node $NODE_FQDN"
   fi
 
   if ss -ltnH 'sport = :8080' 2>/dev/null | grep -q .; then
@@ -505,131 +906,6 @@ kts_packages() {
   systemctl enable --now docker >/dev/null 2>&1 || true
   docker info >/dev/null || { echo "ERROR: Docker daemon is not running."; return 1; }
   echo "Docker ready: $(docker --version)"
-}
-
-# ---------------------------------------------------------------------
-#  Step 3 — location + node in the panel, config.yml from the panel
-# ---------------------------------------------------------------------
-api_call() { # api_call METHOD PATH [BODY]
-  local m=$1 p=$2 b=${3:-}
-  if [[ -n $b ]]; then
-    curl -fsS --max-time 25 -X "$m" \
-      -H "Authorization: Bearer $API_KEY" -H 'Accept: application/json' \
-      -H 'Content-Type: application/json' -d "$b" "$API_URL$p"
-  else
-    curl -fsS --max-time 25 -X "$m" \
-      -H "Authorization: Bearer $API_KEY" -H 'Accept: application/json' "$API_URL$p"
-  fi
-}
-
-json_ids() { # json_ids <fqdn>  -> node id matching the FQDN
-  python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-want = sys.argv[1].lower()
-for n in d.get("data", []):
-    a = n.get("attributes", {})
-    if str(a.get("fqdn", "")).lower() == want:
-        print(a.get("id"))
-        break
-' "$1"
-}
-
-kts_panel_node() {
-  if [[ -z $API_KEY ]]; then
-    echo "No panel Application API key found on this machine."
-    if [[ -f $CFG ]]; then
-      echo "Existing $CFG is kept — the node will not be re-created."
-      return 0
-    fi
-    echo "Create the node in the panel, paste its config to $CFG and re-run."
-    echo "Panel values: name=$NODE_NAME fqdn=$NODE_FQDN daemon=$NODE_DAEMON_PORT sftp=$NODE_SFTP_PORT"
-    echo "              upload=${NODE_UPLOAD_MB}MB memory=${NODE_MEMORY_MB}MB disk=${NODE_DISK_MB}MB"
-    echo "              description=\"$NODE_DESC\""
-    echo "To automate it: export KTS_API_KEY=ptla_… and run again."
-    return 0
-  fi
-
-  local nodes id locs loc_id body
-
-  nodes=$(api_call GET '/api/application/nodes?per_page=100') || {
-    echo "ERROR: the panel API at $API_URL did not answer (HTTP $(panel_status "$API_URL"))."
-    echo "       If the panel opens in your browser, give the script its real address:"
-    echo "       KTS_PANEL_URL=https://panel.example.com KTS_API_KEY=ptla_... bash node-fix.sh"
-    return 1
-  }
-  id=$(printf '%s' "$nodes" | json_ids "$NODE_FQDN")
-
-  # ---- location ------------------------------------------------------
-  locs=$(api_call GET '/api/application/locations?per_page=100' 2>/dev/null) || locs=''
-  loc_id=$(printf '%s' "$locs" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-ls = [x.get("attributes", {}) for x in d.get("data", [])]
-for a in ls:
-    if str(a.get("short", "")).upper() == "KTS":
-        print(a.get("id")); break
-')
-
-  if [[ -z $loc_id ]]; then
-    loc_id=$(api_call POST '/api/application/locations' \
-      "{\"short\":\"$LOC_SHORT\",\"long\":\"$LOC_LONG\"}" \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["attributes"]["id"])' 2>/dev/null) || loc_id=''
-    [[ -n $loc_id ]] && echo "Created location $LOC_SHORT — $LOC_LONG (id $loc_id)"
-  else
-    echo "Using location id $loc_id"
-  fi
-
-  if [[ -z $loc_id ]]; then
-    echo "ERROR: could not create or find a location."
-    return 1
-  fi
-
-  # ---- node ----------------------------------------------------------
-  if [[ -n $id ]]; then
-    echo "Node $NODE_FQDN already exists in the panel (id $id) — updating it"
-  else
-    body=$(printf '{"name":"%s","location_id":%s,"fqdn":"%s","scheme":"https","behind_proxy":true,"maintenance_mode":false,"memory":%s,"memory_overallocate":0,"disk":%s,"disk_overallocate":0,"upload_size":%s,"daemon_sftp":%s,"daemon_listen":%s}' \
-      "$NODE_NAME" "$loc_id" "$NODE_FQDN" "$NODE_MEMORY_MB" "$NODE_DISK_MB" \
-      "$NODE_UPLOAD_MB" "$NODE_SFTP_PORT" "$NODE_DAEMON_PORT")
-    id=$(api_call POST '/api/application/nodes' "$body" \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["attributes"]["id"])' 2>/dev/null) || id=''
-    [[ -z $id ]] && { echo "ERROR: the panel rejected the node creation."; return 1; }
-    echo "Created node $NODE_NAME (id $id) on location $loc_id"
-  fi
-
-  api_call PATCH "/api/application/nodes/$id" \
-    "{\"name\":\"$NODE_NAME\",\"fqdn\":\"$NODE_FQDN\",\"description\":\"$NODE_DESC\",\"memory\":$NODE_MEMORY_MB,\"disk\":$NODE_DISK_MB,\"daemon_sftp\":$NODE_SFTP_PORT,\"daemon_listen\":$NODE_DAEMON_PORT,\"upload_size\":$NODE_UPLOAD_MB,\"maintenance_mode\":false,\"behind_proxy\":true}" \
-    >/dev/null 2>&1 || echo "Note: settings update returned a warning (values are already set)."
-
-  # ---- config.yml straight from the panel ----------------------------
-  mkdir -p /etc/pterodactyl
-  if [[ -f $CFG ]]; then
-    cp -a "$CFG" "${CFG}.backup-$(date +%Y%m%d-%H%M%S)"
-    echo "Backup: ${CFG}.backup-$(date +%Y%m%d-%H%M%S)"
-  fi
-  if curl -fsS --max-time 25 -H "Authorization: Bearer $API_KEY" \
-      "$API_URL/api/application/nodes/$id/configuration" -o "$CFG"; then
-    if grep -qE '^(uuid|token):' "$CFG"; then
-      chmod 600 "$CFG"
-      echo "Downloaded config.yml for node $id (token included)"
-    else
-      echo "ERROR: the panel returned something that is not a Wings config."
-      return 1
-    fi
-  else
-    echo "ERROR: could not download the node configuration."
-    return 1
-  fi
-
-  printf 'NODE_ID=%s\nLOC_ID=%s\n' "$id" "$loc_id" > "$STATE_FILE"
-  echo "Panel node: name=$NODE_NAME fqdn=$NODE_FQDN port=$NODE_DAEMON_PORT memory=128G disk=70G"
 }
 
 # ---------------------------------------------------------------------
@@ -1089,12 +1365,13 @@ kts_verify() {
 #  Logs
 # ---------------------------------------------------------------------
 show_logs() {
-  printf '\n  %s%sWINGS LOGS%s\n' "$C_BOLD" "$C_ICE" "$C_RESET"
-  printf '  %s%s%s\n' "$C_NAVY" "$RULE" "$C_RESET"
+  printf '\n  %s\n' "$(grad "$RULE" 2)"
+  printf '  %s\n' "$(grad 'WINGS LOGS' 1)"
+  printf '  %s\n' "$(grad "$RULE" 4)"
 
   if [[ $ANIM -eq 1 ]]; then
     local f=( '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏' ) i
-    for i in 0 1 2 3 4 5; do
+    for i in 0 1 2 3 4 5 6; do
       printf '\r  %s%s%s %scollecting node logs…%s' "$C_CY" "${f[$i]}" "$C_RESET" "$C_DIM" "$C_RESET"
       sleep 0.08
     done
@@ -1119,7 +1396,7 @@ show_logs() {
     timeout 12 journalctl -u wings -f --no-pager 2>/dev/null | sed 's/^/      /' || true
     printf '  %s(live view ended)%s\n' "$C_DIM" "$C_RESET"
   fi
-  printf '  %s%s%s\n\n' "$C_NAVY" "$RULE" "$C_RESET"
+  printf '  %s\n\n' "$(grad "$RULE" 6)"
 }
 
 # ---------------------------------------------------------------------
@@ -1129,26 +1406,36 @@ summary() {
   local total=$((SECONDS - START_ALL)) f
   printf '\n'
   progress_bar "$STEP_NO" "$TOTAL_STEPS"
-  printf '\n'
-  printf '  %s%s%s\n\n' "$C_NAVY" "$RULE" "$C_RESET"
+  printf '\n\n'
 
   if [[ ${#FAILED[@]} -eq 0 ]]; then
-    printf '  %s%s✔ NODE READY%s\n' "$C_BOLD" "$C_GR" "$C_RESET"
-    printf '  %spanel    %s%s%s\n' "$C_DIM" "$C_ICE" "$API_URL" "$C_RESET"
-    printf '  %snode     %s%s%s %s(%s · 128 GB RAM · 70 GB disk · port %s)%s\n' \
-      "$C_DIM" "$C_ICE" "$NODE_FQDN" "$C_RESET" "$C_DIM" "$NODE_NAME" "$NODE_DAEMON_PORT" "$C_RESET"
-    printf '  %scert     %s%s%s\n' "$C_DIM" "$C_ICE" "$CERT_FILE" "$C_RESET"
-    printf '  %sconfig   %s%s%s\n' "$C_DIM" "$C_ICE" "$CFG" "$C_RESET"
-    printf '  %stime     %s%ss%s\n\n' "$C_DIM" "$C_ICE" "$total" "$C_RESET"
-    printf '  %sKTS Host — Powering Your Hosting Journey%s\n\n' "$C_DIM" "$C_RESET"
+    box_top
+    box_title '✔  NODE READY'
+    printf '  %s│%s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 7)" "$C_RESET"
+    box_kv 'panel'  "$PANEL_FQDN"
+    box_kv 'node'   "$NODE_FQDN"
+    box_kv 'name'   "$NODE_NAME"
+    box_kv 'ram'    '128 GB'
+    box_kv 'disk'   '70 GB'
+    box_kv 'port'   "$NODE_DAEMON_PORT → wings $WINGS_PORT"
+    box_kv 'sftp'   "$NODE_SFTP_PORT"
+    box_kv 'cert'   "$CERT_FILE"
+    box_kv 'config' "$CFG"
+    box_kv 'time'   "${total}s"
+    box_bot
+    printf '\n  %s\n\n' "$(grad 'KTS Host — Powering Your Hosting Journey' 2)"
     exit 0
   fi
 
-  printf '  %s%s✘ FINISHED WITH %d FAILED STEP(S)%s\n' "$C_BOLD" "$C_RD" "${#FAILED[@]}" "$C_RESET"
+  box_top
+  box_title "✘  FINISHED WITH ${#FAILED[@]} FAILED STEP(S)"
+  printf '  %s│%s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 7)" "$C_RESET"
   for f in "${FAILED[@]}"; do
-    printf '    %s· %s%s\n' "$C_YL" "$f" "$C_RESET"
+    box_text "$C_YL· $f$C_RESET" $((2 + ${#f}))
   done
-  printf '\n  %sTotal time %ss%s\n\n' "$C_DIM" "$total" "$C_RESET"
+  box_kv 'time' "${total}s"
+  box_bot
+  printf '\n'
   exit 1
 }
 
@@ -1162,7 +1449,7 @@ main() {
   fi
 
   if [[ ! -t 0 || ! -t 1 ]]; then
-    printf '%sThis script needs an interactive terminal (it asks for the node FQDN).%s\n' \
+    printf '%sThis script needs an interactive terminal (it asks for the panel and node FQDN).%s\n' \
       "$C_RD" "$C_RESET" >&2
     exit 1
   fi
