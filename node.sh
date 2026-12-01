@@ -239,8 +239,107 @@ wizard() {
 # ---------------------------------------------------------------------
 norm_url() {
   local u=$1
+  [[ -z $u ]] && return 0
   u="${u#http://}"; u="${u#https://}"; u="${u%/}"
   printf 'https://%s' "$u"
+}
+
+url_host() { # url_host <url> -> host[:port] only
+  local h=$1
+  h="${h#http://}"; h="${h#https://}"
+  printf '%s' "${h%%/*}"
+}
+
+# HTTP status the panel Application API returns for <base-url> (000 = no answer)
+panel_status() {
+  local u=${1%/} code
+  code=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${API_KEY:-kts}" \
+    -H 'Accept: application/json' \
+    "$u/api/application/nodes?per_page=1" 2>/dev/null) || code=000
+  printf '%s' "${code:-000}"
+}
+
+# Every address the panel could live at, most likely first, each host once
+panel_candidates() {
+  local seen=' ' h tmp
+  _kts_add() {
+    local u=$1
+    [[ -z $u ]] && return 0
+    u=$(url_host "$u")
+    [[ -z $u ]] && return 0
+    [[ $seen == *"|$u|"* ]] && return 0
+    seen+="|$u|"
+    printf 'https://%s\n' "$u"
+  }
+
+  [[ -n ${KTS_PANEL_URL:-} ]] && _kts_add "$KTS_PANEL_URL"
+
+  # an old wings config often points at this very node — that is not the panel
+  if [[ -f $CFG ]] && grep -q '^remote:' "$CFG"; then
+    tmp=$(grep -m1 '^remote:' "$CFG" | sed -E "s/^remote:[[:space:]]*//; s/[\"']//g")
+    [[ $(url_host "$tmp") != "$NODE_FQDN" ]] && _kts_add "$tmp"
+  fi
+
+  if [[ -f /var/www/pterodactyl/.env ]] && grep -q '^APP_URL=' /var/www/pterodactyl/.env; then
+    tmp=$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env | cut -d= -f2- \
+          | tr -d '"' | tr -d "'" | tr -d ' ')
+    _kts_add "$tmp"
+  fi
+
+  local base=${NODE_FQDN#*.}
+  _kts_add "$base"
+  _kts_add "panel.$base"
+  _kts_add "ptero.$base"
+  [[ $base == *.* ]] && _kts_add "${base#*.}"
+  _kts_add "$NODE_FQDN"
+}
+
+# Find the panel by asking each candidate; 200 wins, an auth error still proves it is a panel
+detect_panel() {
+  local scheme u code first=''
+  for scheme in https http; do
+    while IFS= read -r u; do
+      [[ -z $u ]] && continue
+      u="$scheme://$(url_host "$u")"
+      code=$(panel_status "$u")
+      case "$code" in
+        200|201) API_URL=$u; PANEL_SOURCE="auto-detected ($scheme)"; return 0 ;;
+        401|403|404) [[ -z $first ]] && first="$u|$code" ;;
+      esac
+    done < <(panel_candidates)
+  done
+  if [[ -n $first ]]; then
+    API_URL=${first%|*}; PANEL_SOURCE="found (HTTP ${first##*|})"
+    return 0
+  fi
+  return 1
+}
+
+# Only used when nothing answered — one question, Enter keeps the best guess
+ask_panel_url() {
+  local tries=0 u h cand code
+  printf '\n  %s%s!%s %sNo panel answered automatically.%s\n' \
+    "$C_BOLD" "$C_YL" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
+  printf '  %sTried: %s%s\n' "$C_DIM" "$(panel_candidates | tr '\n' ' ')" "$C_RESET" >&2
+  while (( tries < 3 )); do
+    tries=$((tries + 1))
+    printf '  %s❯%s %sPanel URL%s %s(e.g. https://panel.example.com — Enter keeps %s)%s: ' \
+      "$C_CY" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$(url_host "$API_URL")" "$C_RESET" >&2
+    if ! IFS= read -r u; then printf '\n' >&2; break; fi
+    [[ -z $u ]] && break
+    h=$(url_host "$u")
+    [[ -z $h ]] && continue
+    for cand in "https://$h" "http://$h"; do
+      code=$(panel_status "$cand")
+      case "$code" in
+        200|201) API_URL=$cand; PANEL_FQDN=$h; PANEL_SOURCE='entered by you'; return 0 ;;
+        401|403) API_URL=$cand; PANEL_FQDN=$h; PANEL_SOURCE="entered by you (HTTP $code)"; return 0 ;;
+      esac
+    done
+    printf '  %s%s did not answer the panel API — check the address%s\n' "$C_RD" "$h" "$C_RESET" >&2
+  done
+  printf '  %sContinuing with %s%s\n' "$C_DIM" "$API_URL" "$C_RESET" >&2
 }
 
 ensure_api_key() {
@@ -283,21 +382,19 @@ PHP
 autodetect() {
   local f k
 
-  # ---- panel URL -----------------------------------------------------
-  if [[ -n ${KTS_PANEL_URL:-} ]]; then
-    API_URL=$(norm_url "$KTS_PANEL_URL"); PANEL_SOURCE='KTS_PANEL_URL'
-  elif [[ -f $CFG ]] && grep -q '^remote:' "$CFG"; then
-    API_URL=$(grep -m1 '^remote:' "$CFG" | sed -E "s/^remote:[[:space:]]*//; s/[\"']//g")
-    API_URL=$(norm_url "$API_URL"); PANEL_SOURCE='existing wings config'
+  # ---- panel URL: try every likely address, keep the one that answers ----
+  if detect_panel; then
+    :
   elif [[ -f /var/www/pterodactyl/.env ]] && grep -q '^APP_URL=' /var/www/pterodactyl/.env; then
-    API_URL=$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env | cut -d= -f2- | tr -d '"'"'")
-    API_URL=$(norm_url "$API_URL"); PANEL_SOURCE='local panel .env'
+    API_URL=$(norm_url "$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env | cut -d= -f2- \
+              | tr -d '"' | tr -d "'" | tr -d ' ')")
+    PANEL_SOURCE='local panel .env (not reachable from here)'
   else
     local rest=${NODE_FQDN#*.}
     if [[ $rest == *.* ]]; then API_URL="https://$rest"; else API_URL="https://$NODE_FQDN"; fi
-    PANEL_SOURCE='derived from the node FQDN'
+    PANEL_SOURCE='derived from the node FQDN (not verified)'
   fi
-  PANEL_FQDN=${API_URL#https://}; PANEL_FQDN=${PANEL_FQDN%%/*}
+  PANEL_FQDN=$(url_host "$API_URL")
 
   # ---- API key -------------------------------------------------------
   API_KEY=${KTS_API_KEY:-${PANEL_API_KEY:-}}
@@ -312,6 +409,16 @@ autodetect() {
   fi
   [[ -z $API_KEY ]] && ensure_api_key >/dev/null 2>&1 || true
   [[ -z $KEY_SOURCE ]] && KEY_SOURCE='none'
+
+  # ---- is this really the panel? -------------------------------------
+  if [[ -n $API_KEY ]]; then
+    k=$(panel_status "$API_URL")
+    case "$k" in
+      200|201) PANEL_SOURCE="$PANEL_SOURCE — API verified" ;;
+      401|403) PANEL_SOURCE="$PANEL_SOURCE — reachable, key rejected" ;;
+      *)       [[ ${KTS_NO_PROMPT:-0} == 1 ]] || ask_panel_url ;;
+    esac
+  fi
 }
 
 show_plan() {
@@ -449,7 +556,9 @@ kts_panel_node() {
   local nodes id locs loc_id body
 
   nodes=$(api_call GET '/api/application/nodes?per_page=100') || {
-    echo "ERROR: panel API unreachable at $API_URL (check the URL and the key)."
+    echo "ERROR: the panel API at $API_URL did not answer (HTTP $(panel_status "$API_URL"))."
+    echo "       If the panel opens in your browser, give the script its real address:"
+    echo "       KTS_PANEL_URL=https://panel.example.com KTS_API_KEY=ptla_... bash node-fix.sh"
     return 1
   }
   id=$(printf '%s' "$nodes" | json_ids "$NODE_FQDN")
