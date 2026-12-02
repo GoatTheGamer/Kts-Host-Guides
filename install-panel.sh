@@ -6,8 +6,11 @@
 #   with those answers — nothing to retype inside the installer.
 #
 #   Run as root:   sudo bash kts-pterodactyl.sh
+#   From GitHub:   sudo bash <(curl -fsSL https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main/install-panel.sh)
 #   Switches:      KTS_ANIM=0    turn off animations
 #                  KTS_DRYRUN=1  show the settings, install nothing
+#                  KTS_REPO_BASE=https://raw.githubusercontent.com/<you>/<fork>/main
+#                                override the raw GitHub base used for node.sh
 #
 #   Supported: Debian 12 (Bookworm) / Ubuntu 24.04 LTS
 # ======================================================================
@@ -46,8 +49,12 @@ DRYRUN=0
 #  Fixed values
 # ---------------------------------------------------------------------
 TOTAL_STEPS=5
-REPO_BASE='https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main'
-WINGS_INSTALLER_URL='https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main/node.sh'
+# Single source of truth for every guide file fetched over HTTP.
+# Override without editing the script: KTS_REPO_BASE='.../your-fork/main'
+REPO_BASE="${KTS_REPO_BASE:-https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main}"
+REPO_BASE="${REPO_BASE%/}"
+WINGS_INSTALLER_URL="${REPO_BASE}/node.sh"
+UPSTREAM_PANEL_INSTALLER_URL='https://raw.githubusercontent.com/pterodactyl-installer/pterodactyl-installer/master/install.sh'
 PANEL_CONFIG='/etc/pterodactyl/config.yml'
 PANEL_DIR='/var/www/pterodactyl'
 PANEL_LOG='/var/log/kts-panel-install.log'
@@ -128,15 +135,15 @@ ask_yn() { # ask_yn "question" [y|n]  -> 0 yes / 1 no
   # firewall ports = yes; Let's Encrypt = no; telemetry = no.
   case "$prompt" in
     "Set up UFW firewall (opens 22, 80, 443)?")
-      printf '  %s?%s %s %s%s%s y (automatic)\\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[Y/n]" "$C_RESET"
+      printf '  %s?%s %s %s%s%s y (automatic)\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[Y/n]" "$C_RESET"
       return 0
       ;;
     "Configure HTTPS with Let's Encrypt? (not needed behind a Cloudflare tunnel)")
-      printf '  %s?%s %s %s%s%s n (automatic)\\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[y/N]" "$C_RESET"
+      printf '  %s?%s %s %s%s%s n (automatic)\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[y/N]" "$C_RESET"
       return 1
       ;;
     "Send anonymous telemetry to the Pterodactyl project?")
-      printf '  %s?%s %s %s%s%s n (automatic)\\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[y/N]" "$C_RESET"
+      printf '  %s?%s %s %s%s%s n (automatic)\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[y/N]" "$C_RESET"
       return 1
       ;;
   esac
@@ -226,6 +233,30 @@ gen_db_pass() {
     p+=$(head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9')
   done
   printf '%s' "${p:0:32}"
+}
+
+# Download a shell script to a file and only then run it. Never pipe curl
+# straight into bash: a 404 or an HTML error page would be executed as code
+# and show up as "/dev/fd/63: line 1: 404:: command not found".
+fetch_script() { # fetch_script "URL" "/path/to/save"
+  local url=$1 dest=$2 first
+  if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 \
+    "$url" -o "$dest"; then
+    badl "Could not download: $url"
+    dim  "Check the base URL (KTS_REPO_BASE='${REPO_BASE}') and that the file exists on that branch."
+    return 1
+  fi
+  if [[ ! -s $dest ]]; then
+    badl "Downloaded file is empty: $url"
+    return 1
+  fi
+  first=$(head -n 1 "$dest")
+  if [[ $first != '#!'* ]]; then
+    badl "That URL did not return a script — got: ${first:0:80}"
+    dim  "Wrong base URL or branch. Fix KTS_REPO_BASE, do not run the downloaded file."
+    return 1
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------------
@@ -380,11 +411,9 @@ panel_install() {
 
   dim "Fetching upstream Pterodactyl installer…"
   : > "$PANEL_LOG"
-  if ! curl -fL --retry 2 --connect-timeout 15 \
-    "https://raw.githubusercontent.com/pterodactyl-installer/pterodactyl-installer/master/install.sh" \
-    -o /tmp/kts-panel-installer.sh; then
+  if ! fetch_script "$UPSTREAM_PANEL_INSTALLER_URL" /tmp/kts-panel-installer.sh; then
     badl "Could not download the upstream installer. Check network and URL."
-    printf '%s\\n' "Download failed at $(date -Is)" >> "$PANEL_LOG"
+    printf '%s\n' "Download failed at $(date -Is)" >> "$PANEL_LOG"
     return 1
   fi
 
@@ -538,7 +567,7 @@ step_wings() {
 
   printf '\n'
   say "Command that will be run:"
-  kv "" "bash <(curl -s ${WINGS_INSTALLER_URL})"
+  kv "" "curl -fsSL ${WINGS_INSTALLER_URL} -o /tmp/kts-wings-installer.sh && bash /tmp/kts-wings-installer.sh"
   printf '\n'
   say "Answer the installer in this order:"
   kv "1" "3"
@@ -556,13 +585,20 @@ step_wings() {
 
   if ! ask_yn "Run the Wings installer now?" y; then
     DSKIP+=("Wings installation")
-    dim "Skipped. Run it later: bash <(curl -s ${WINGS_INSTALLER_URL})"
+    dim "Skipped. Run it later: curl -fsSL ${WINGS_INSTALLER_URL} -o /tmp/kts-wings-installer.sh && bash /tmp/kts-wings-installer.sh"
     return 0
   fi
 
   printf '\n'
-  bash <(curl -s "$WINGS_INSTALLER_URL")
-  local rc=$?
+  local rc=0
+  if fetch_script "$WINGS_INSTALLER_URL" /tmp/kts-wings-installer.sh; then
+    bash /tmp/kts-wings-installer.sh
+    rc=$?
+    rm -f /tmp/kts-wings-installer.sh
+  else
+    rc=1
+    badl "Wings installer not started — the URL above did not return a script."
+  fi
   printf '\n'
   [[ $rc -ne 0 ]] && warn "Installer exited with code $rc."
   if ask_yn "Did Wings install successfully?" y; then
@@ -604,15 +640,15 @@ step_wings_fix() {
   fi
 
   printf '\n'
+  if [[ $DRYRUN -eq 1 ]]; then
+    dim "Dry run — not touching the file or restarting Wings."
+    return 0
+  fi
+
   if [[ ! -f ${PANEL_CONFIG}.backup ]]; then
     cp "$PANEL_CONFIG" "${PANEL_CONFIG}.backup" && okl "Backup: ${PANEL_CONFIG}.backup"
   else
     dim "Backup already exists, keeping it."
-  fi
-
-  if [[ $DRYRUN -eq 1 ]]; then
-    dim "Dry run — not editing the file."
-    return 0
   fi
 
   if sed -i "s|^remote:.*|remote: 'https://${CFG_FQDN}'|" "$PANEL_CONFIG"; then
@@ -650,6 +686,9 @@ final_summary() {
   hr
   printf '  %s%sINSTALLATION SUMMARY%s  %s(%ss)%s\n\n' \
     "$C_BOLD" "$C_MG" "$C_RESET" "$C_DIM" "$total" "$C_RESET"
+  if [[ $DRYRUN -eq 1 ]]; then
+    printf '  %sDRY RUN — the list below is what WOULD have happened.%s\n\n' "$C_YL" "$C_RESET"
+  fi
 
   if [[ ${#DOS[@]} -gt 0 ]]; then
     printf '  %sCOMPLETED%s\n' "$C_GR" "$C_RESET"
@@ -677,6 +716,11 @@ final_summary() {
   dim "Install log: $PANEL_LOG"
   printf '\n'
   hr
+
+  if [[ $DRYRUN -eq 1 ]]; then
+    printf '  %sDry run complete — nothing was installed.%s\n\n' "$C_YL" "$C_RESET"
+    exit 0
+  fi
 
   if [[ ${#DONT[@]} -eq 0 && ${#DSKIP[@]} -eq 0 ]]; then
     printf '  %s%s🎉 PANEL + WINGS READY%s\n' "$C_BOLD" "$C_GR" "$C_RESET"
