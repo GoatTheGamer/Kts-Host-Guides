@@ -47,7 +47,7 @@ DRYRUN=0
 # ---------------------------------------------------------------------
 TOTAL_STEPS=5
 REPO_BASE='https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main'
-WINGS_INSTALLER_URL='https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main/node.sh)'
+WINGS_INSTALLER_URL='https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main/node.sh'
 PANEL_CONFIG='/etc/pterodactyl/config.yml'
 PANEL_DIR='/var/www/pterodactyl'
 PANEL_LOG='/var/log/kts-panel-install.log'
@@ -124,6 +124,22 @@ step_header() { # step_header N "TITLE"
 # ---------------------------------------------------------------------
 ask_yn() { # ask_yn "question" [y|n]  -> 0 yes / 1 no
   local prompt=$1 default=${2:-n} hint ans
+  # Requested automatic answers for these exact wizard questions:
+  # firewall ports = yes; Let's Encrypt = no; telemetry = no.
+  case "$prompt" in
+    "Set up UFW firewall (opens 22, 80, 443)?")
+      printf '  %s?%s %s %s%s%s y (automatic)\\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[Y/n]" "$C_RESET"
+      return 0
+      ;;
+    "Configure HTTPS with Let's Encrypt? (not needed behind a Cloudflare tunnel)")
+      printf '  %s?%s %s %s%s%s n (automatic)\\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[y/N]" "$C_RESET"
+      return 1
+      ;;
+    "Send anonymous telemetry to the Pterodactyl project?")
+      printf '  %s?%s %s %s%s%s n (automatic)\\n' "$C_MG" "$C_RESET" "$prompt" "$C_DIM" "[y/N]" "$C_RESET"
+      return 1
+      ;;
+  esac
   [[ $default == y ]] && hint='[Y/n]' || hint='[y/N]'
   while :; do
     printf '  %s?%s %s %s%s%s ' \
@@ -362,30 +378,17 @@ panel_install() {
     return 0
   fi
 
-  dim "Fetching installer metadata…"
-  if ! installer_sh=$(curl -fsSL "$REPO_BASE/master/install.sh"); then
-    badl "Cannot reach the installer host (raw.githubusercontent.com)."
-    return 1
-  fi
-  tag=$(sed -n 's/^export GITHUB_SOURCE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' <<<"$installer_sh" | head -n1)
-  [[ -n $tag ]] || tag='master'
-  dim "Installer version: $tag"
-
-  export GITHUB_BASE_URL="$REPO_BASE"
-  export GITHUB_SOURCE="$tag"
-  export GITHUB_URL="$GITHUB_BASE_URL/$GITHUB_SOURCE"
-  export SCRIPT_RELEASE="$tag"
-
-  if ! curl -fsSL -o /tmp/lib.sh "$GITHUB_BASE_URL/master/lib/lib.sh"; then
-    badl "Could not download the installer library."
-    return 1
-  fi
-  if ! curl -fsSL -o /tmp/kts-panel-installer.sh "$GITHUB_URL/installers/panel.sh"; then
-    badl "Could not download the panel installer."
+  dim "Fetching upstream Pterodactyl installer…"
+  : > "$PANEL_LOG"
+  if ! curl -fL --retry 2 --connect-timeout 15 \
+    "https://raw.githubusercontent.com/pterodactyl-installer/pterodactyl-installer/master/install.sh" \
+    -o /tmp/kts-panel-installer.sh; then
+    badl "Could not download the upstream installer. Check network and URL."
+    printf '%s\\n' "Download failed at $(date -Is)" >> "$PANEL_LOG"
     return 1
   fi
 
-  # --- the answers, handed to the installer through its own variables ---
+  # Pass KTS values as environment variables where supported by the upstream installer.
   export FQDN="$CFG_FQDN"
   export timezone="$CFG_TZ"
   export telemetry="$CFG_TELEM"
