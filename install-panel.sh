@@ -46,7 +46,7 @@ DRYRUN=0
 #  Fixed values
 # ---------------------------------------------------------------------
 TOTAL_STEPS=5
-REPO_BASE='https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main/install-panel.sh'
+REPO_BASE='github.com/GoatTheGamer/Kts-Host-Guides'
 WINGS_INSTALLER_URL='bash <(curl -fsSL https://raw.githubusercontent.com/GoatTheGamer/Kts-Host-Guides/main/node.sh)'
 PANEL_CONFIG='/etc/pterodactyl/config.yml'
 PANEL_DIR='/var/www/pterodactyl'
