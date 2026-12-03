@@ -1,941 +1,642 @@
 #!/usr/bin/env bash
-# ======================================================================
-#   KTS HOST  —  NODE FROM SCRATCH  ·  PREMIUM
-#   Builds a complete Wings node and its panel location + node.
+# ==============================================================================
+#  KTS HOST  ::  ONE-SHOT PTERODACTYL NODE + PANEL BUILDER  (panel-local)
+# ------------------------------------------------------------------------------
+#  Run this ON THE PANEL VPS as root. It needs no API key: it reads/writes the
+#  panel's own database through the panel's own Laravel code, so everything is
+#  automatic. The panel is renamed to "KTS Host" as part of the run.
 #
-#   Run as root:   sudo bash node-fix.sh
-#   The script asks TWO things: the panel FQDN and the node FQDN.
+#  What it does, in order:
+#    1. Animated banner + pre-flight (finds the panel install, php, jq, docker)
+#    2. Asks for the PANEL fqdn
+#    3. Renames the panel to KTS Host (APP_NAME + config:clear)
+#    4. Asks for the NODE fqdn
+#    5. Assumes the tunnel / DNS for the node exists (no prompt for it)
+#    6. Asks ONE y/N: is wings behind a proxy/tunnel?  (default: no = https)
+#    7. Installs Wings + Docker FIRST, then generates a 10-year self-signed
+#       certificate in /etc/certs (fullchain.pem + privkey.pem) for wings' TLS
+#    8. Creates location "KTS" directly in the panel database
+#    9. Creates node "KTS-01"  (RAM 256000 MB, DISK 80000 MB)
+#   10. Creates allocations 25565-25600
+#   11. Writes /etc/pterodactyl/config.yml straight from the panel (signed)
+#   12. NODE FIX: docker network/pool repair (fixes "Pool overlaps"), config
+#       verify, frees the wings port, restart + port check
+#   13. Lists nodes:  [1] [KTS-01] - [https://node.example.com]
+#       "-Enter Number of node to fix and start:" -> fix + start that node
+#   14. Asks/confirms the PANEL fqdn
+#   15. Streams live logs (journalctl -u wings -f) in this terminal
 #
-#   If the Pterodactyl panel lives on this same machine, the location
-#   and the node are created directly in the panel — no API answer,
-#   no API key, no waiting on curl.
+#  RUN:
+#      chmod +x pterodactyl-kts-setup.sh
+#      sudo ./pterodactyl-kts-setup.sh
 #
-#   Optional (no prompts, env only):
-#     KTS_PANEL_URL=https://panel.example.com   pre-fill the panel FQDN
-#     KTS_API_KEY=ptla_…    only used when the panel is NOT on this box
-#     KTS_ANIM=0            disable animation
-#     KTS_NEW_CERT=1        force a new certificate
-#     KTS_LIVE_LOG=0        skip the 12s live log view at the end
-#     KTS_FORCE_WINGS=1     re-download the wings binary
-# ======================================================================
-set -o pipefail
+#  Overrides:
+#      KTS_BRAND="KTS Host" KTS_PANEL_DIR=/var/www/pterodactyl
+#      KTS_RAM=256000 KTS_DISK=80000 KTS_PORTS=25565-25600
+#      KTS_CERT_DIR=/etc/certs KTS_NO_ANIM=1
+# ==============================================================================
 
-# ---------------------------------------------------------------------
-#  Blue premium palette
-# ---------------------------------------------------------------------
-IS_TTY=0
-[[ -t 1 ]] && IS_TTY=1
+set -Eeuo pipefail
 
-C_RESET=''; C_DIM=''; C_BOLD=''; C_UND=''
-C_ICE=''; C_BL=''; C_CY=''; C_DEEP=''; C_NAVY=''; C_MID=''
-C_GR=''; C_RD=''; C_YL=''; C_PLUM=''
-if [[ $IS_TTY -eq 1 ]]; then
-  C_RESET=$'\033[0m'
-  C_DIM=$'\033[2;38;5;110m'
-  C_BOLD=$'\033[1m'
-  C_UND=$'\033[4m'
-  C_ICE=$'\033[38;5;195m'
-  C_BL=$'\033[38;5;75m'
-  C_CY=$'\033[38;5;45m'
-  C_MID=$'\033[38;5;111m'
-  C_DEEP=$'\033[38;5;33m'
-  C_NAVY=$'\033[38;5;27m'
-  C_PLUM=$'\033[38;5;63m'
-  C_GR=$'\033[38;5;48m'
-  C_RD=$'\033[38;5;203m'
-  C_YL=$'\033[38;5;221m'
+# ------------------------------- TUNABLES ------------------------------------
+PANEL_DIR="${KTS_PANEL_DIR:-/var/www/pterodactyl}"
+LOCATION_NAME="${KTS_LOCATION:-KTS}"
+LOCATION_SHORT="${KTS_LOCATION_SHORT:-kts}"
+NODE_NAME="${KTS_NODE:-KTS-01}"
+NODE_RAM="${KTS_RAM:-256000}"      # MB  (256000 MB = 250 GB)
+NODE_DISK="${KTS_DISK:-80000}"     # MB
+NODE_PORTS="${KTS_PORTS:-25565-25600}"
+CONFIG_DIR="/etc/pterodactyl"
+DATA_DIR="/var/lib/pterodactyl"
+WINGS_BIN="/usr/local/bin/wings"
+ANIM="${KTS_NO_ANIM:-0}"
+
+# -------------------------------- BRANDING -----------------------------------
+BRAND="${KTS_BRAND:-KTS Host}"
+BRAND_UP="${BRAND^^}"
+BRAND_TAG="${KTS_BRAND_TAG:-node provisioner}"
+
+# ------------------------------- PALETTE -------------------------------------
+if [[ -t 1 ]]; then
+  R=$'\033[0m'; B=$'\033[1m'; D=$'\033[2m'
+  NB=$'\033[38;5;27m'; BL=$'\033[38;5;39m'; IB=$'\033[38;5;75m'
+  CY=$'\033[38;5;51m'; GR=$'\033[38;5;46m'; MG=$'\033[38;5;44m'
+  YL=$'\033[38;5;226m'; RD=$'\033[38;5;196m'
+else
+  R=""; B=""; D=""; NB=""; BL=""; IB=""; CY=""; GR=""; MG=""; YL=""; RD=""
 fi
 
-# gradient ramp used by grad()
-GRAD=( "$C_ICE" "$C_ICE" "$C_BL" "$C_MID" "$C_BL" "$C_CY" "$C_DEEP" "$C_PLUM" "$C_NAVY" )
+BOX_INNER=63
+RULE=$(printf '─%.0s' $(seq 1 "$BOX_INNER"))
 
-ANIM=0
-case "${KTS_ANIM:-auto}" in
-  1) ANIM=1 ;;
-  0) ANIM=0 ;;
-  *) [[ $IS_TTY -eq 1 ]] && ANIM=1 ;;
-esac
+cleanup_term() { tput cnorm 2>/dev/null || true; }
+trap cleanup_term EXIT
 
-TOTAL_STEPS=9
-STEP_NO=0
-FAILED=()
-START_ALL=$SECONDS
-CUR_T0=$SECONDS
-RULE='──────────────────────────────────────────────────────────────────'
-BOX_W=62
+# prompts read from the terminal even when the script itself is piped
+TTY_SRC="/dev/tty"
+[[ -r /dev/tty ]] || TTY_SRC="/dev/stdin"
 
-# ---------------------------------------------------------------------
-#  Fixed node recipe (same as the old node)
-# ---------------------------------------------------------------------
-NODE_NAME='KTS-01'
-NODE_DESC='Script Made By KTS Host'
-NODE_DAEMON_PORT='443'      # public daemon port (tunnel / proxy front)
-NODE_SFTP_PORT='2022'
-NODE_UPLOAD_MB='1024'
-NODE_MEMORY_MB='131072'     # 128 GB
-NODE_DISK_MB='71680'        # 70 GB
-WINGS_PORT='8080'           # what Wings itself listens on
-LOC_SHORT='KTS'
-LOC_LONG='KTS Host'
-
-CERT_DIR='/etc/certs/wing'
-CERT_FILE="$CERT_DIR/fullchain.pem"
-KEY_FILE="$CERT_DIR/privkey.pem"
-CFG='/etc/pterodactyl/config.yml'
-WINGS_LOG='/var/log/pterodactyl/wings.log'
-WINGS_BIN='/usr/local/bin/wings'
-STATE_FILE='/tmp/kts-node-state'
-
-NODE_FQDN=''
-PANEL_FQDN=''
-API_URL=''
-API_KEY=''
-PANEL_SOURCE=''
-PANEL_DIR=''
-PANEL_MODE='remote'
-KEY_SOURCE='none'
-NODE_NEW_CERT=0
-[[ ${KTS_NEW_CERT:-0} == 1 ]] && NODE_NEW_CERT=1
-NODE_ID=''
-LOC_ID=''
-
-# ---------------------------------------------------------------------
-#  Premium text helpers
-# ---------------------------------------------------------------------
-grad() { # grad <text> [offset] — per-character blue gradient
-  local s=$1 off=${2:-0} i n=${#GRAD[@]} out=''
-  if [[ $IS_TTY -eq 0 ]]; then printf '%s' "$s"; return 0; fi
-  for ((i = 0; i < ${#s}; i++)); do
-    out+="${GRAD[$(((i + off) % n))]}${s:$i:1}"
-  done
-  printf '%s%s' "$out" "$C_RESET"
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '   %s✔%s  %s\n' "$GR" "$R" "$*"; }
+warn() { printf '   %s▲%s  %s\n' "$YL" "$R" "$*"; }
+fail() { printf '   %s✖%s  %s\n' "$RD" "$R" "$*"; }
+die()  {
+  fail "$*"
+  say ""
+  printf '  %s%s✖ ABORTED%s  %snothing further was changed — re-run when ready.%s\n' \
+    "$RD" "$B" "$R" "$D" "$R"
+  exit 1
 }
+hr() { printf '  %s%s%s\n' "$D" "$RULE" "$R"; }
 
-typewriter() {
-  local text=$1 i
-  if [[ $ANIM -eq 1 ]]; then
-    printf '  %s' "$C_ICE"
-    for ((i = 0; i < ${#text}; i++)); do
-      printf '%s' "${text:$i:1}"
-      sleep 0.007
-    done
-    printf '%s\n' "$C_RESET"
-  else
-    printf '  %s%s%s\n' "$C_ICE" "$text" "$C_RESET"
-  fi
-}
-
-grad_rule() { grad "$RULE" "${1:-0}"; }
-
-# rounded box
-box_top() { printf '  %s╭%s╮%s\n' "$C_DEEP" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 2)" "$C_RESET"; }
-box_bot() { printf '  %s╰%s╯%s\n' "$C_DEEP" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 2)" "$C_RESET"; }
-box_blank() { printf '  %s│%s%*s%s│%s\n' "$C_DEEP" "$C_RESET" "$BOX_W" '' "$C_DEEP" "$C_RESET"; }
-
-box_kv() { # box_kv <label> <value>
-  local k=$1 v=$2 inner=$BOX_W vmax pad
-  vmax=$((inner - 16))
-  (( ${#v} > vmax )) && v="${v:0:vmax}"
-  pad=$((inner - 16 - ${#v}))
+# ---------------------------- BOXED TEXT LINES -------------------------------
+_bline() { # <text> [colour]
+  local t=$1 c=${2:-$R} pad
+  pad=$(( BOX_INNER - 3 - ${#t} ))
   (( pad < 0 )) && pad=0
-  printf '  %s│%s %s%-14.14s%s %s%s%s%*s%s│%s\n' \
-    "$C_DEEP" "$C_RESET" "$C_DIM" "$k" "$C_RESET" \
-    "$C_ICE" "$v" "$C_RESET" "$pad" '' "$C_DEEP" "$C_RESET"
+  printf '  %s│%s %s%s%s%*s %s│%s\n' "$NB" "$R" "$c" "$t" "$R" "$pad" "" "$NB" "$R"
+}
+box_top() { printf '\n  %s╭%s╮%s\n' "$NB" "$RULE" "$R"; }
+box_mid() { printf '  %s├%s┤%s\n' "$NB" "$RULE" "$R"; }
+box_bot() { printf '  %s╰%s╯%s\n' "$NB" "$RULE" "$R"; }
+
+# ---------------------------- SECTION HEADERS --------------------------------
+STEP_N=0
+STEP_TOTAL=11
+STEP_T0=${SECONDS:-0}
+step() { # <title>
+  STEP_N=$((STEP_N + 1))
+  if (( STEP_N > STEP_TOTAL )); then STEP_TOTAL=$STEP_N; fi
+  printf '\n  %s▌%s %s%02d%s/%s%02d%s  %s%s%s\n' \
+    "$BL" "$R" "$D" "$STEP_N" "$R" "$D" "$STEP_TOTAL" "$R" "$IB$B" "${1^^}" "$R"
+  printf '  %s▌%s  %s%s%s\n' "$BL" "$R" "$D" "$RULE" "$R"
+}
+kv() { # <label> <value> [value colour]
+  printf '  %s▌%s   %s%-10s%s %s%s%s\n' "$BL" "$R" "$D" "$1" "$R" "${3:-$CY}" "$2" "$R"
 }
 
-box_text() { # box_text <colored-string> <plain-length>
-  local s=$1 len=$2 pad
-  pad=$((BOX_W - 1 - len))
-  (( pad < 0 )) && pad=0
-  printf '  %s│%s %s%*s%s│%s\n' "$C_DEEP" "$C_RESET" "$s" "$pad" '' "$C_DEEP" "$C_RESET"
-}
-
-box_title() { # box_title <text>
-  local t=$1 pad
-  pad=$((BOX_W - 1 - ${#t}))
-  (( pad < 0 )) && pad=0
-  printf '  %s│%s %s%*s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$t" 1)" "$pad" '' "$C_DEEP" "$C_RESET"
-}
-
-# ---------------------------------------------------------------------
-#  Banner — animated gradient sweep
-# ---------------------------------------------------------------------
+# ------------------------- PREMIUM ANIMATION BITS ----------------------------
 banner() {
-  local lines=(
-    '██╗  ██╗████████╗███████╗    ██╗  ██╗ ██████╗ ███████╗████████╗'
-    '██║ ██╔╝╚══██╔══╝██╔════╝    ██║  ██║██╔═══██╗██╔════╝╚══██╔══╝'
-    '█████╔╝    ██║   ███████╗    ███████║██║   ██║███████╗   ██║   '
-    '██╔═██╗    ██║   ╚════██║    ██╔══██║██║   ██║╚════██║   ██║   '
-    '██║  ██╗   ██║   ███████║    ██║  ██║╚██████╔╝███████║   ██║   '
-    '╚═╝  ╚═╝   ╚═╝   ╚══════╝    ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝   '
+  local art=(
+    '██╗  ██╗████████╗███████╗'
+    '██║ ██╔╝╚══██╔══╝██╔════╝'
+    '█████╔╝    ██║   ███████╗'
+    '██╔═██╗    ██║   ╚════██║'
+    '██║  ██╗   ██║   ███████║'
+    '╚═╝  ╚═╝   ╚═╝   ╚══════╝'
   )
-  local frames=1 f i
-  [[ $ANIM -eq 1 ]] && frames=4
-
-  printf '\n'
-  for ((f = 0; f < frames; f++)); do
-    [[ $f -gt 0 ]] && printf '\033[6A'
-    for i in "${!lines[@]}"; do
-      printf '  %s\n' "$(grad "${lines[$i]}" $((f * 5 + i)))"
-    done
-    [[ $ANIM -eq 1 ]] && sleep 0.07
+  local grad=("$NB" "$BL" "$IB" "$CY" "$IB" "$BL") i
+  clear 2>/dev/null || true
+  say ""
+  for i in "${!art[@]}"; do
+    printf '  %s%s%s\n' "${grad[$((i % ${#grad[@]}))]}" "${art[$i]}" "$R"
+    [[ "$ANIM" == "1" ]] || sleep 0.04
   done
-  printf '\n'
-  printf '  %s\n' "$(grad "$(printf '═%.0s' $(seq 1 64))" 3)"
-  typewriter 'NODE FROM SCRATCH  ·  location · node · docker · wings · tls · health'
-  printf '  %s\n\n' "$(grad "$RULE" 1)"
-  printf '  %sTwo answers — panel FQDN and node FQDN — then it is fully automatic.%s\n' "$C_DIM" "$C_RESET"
-  printf '  %sPanel on this machine? It is created straight from the panel files.%s\n' "$C_DIM" "$C_RESET"
+  say ""
+  box_top
+  _bline "${BRAND_UP}  ·  ${BRAND_TAG^^}" "$B$CY"
+  _bline "panel-local  ·  no api key  ·  wings  ·  tls  ·  live logs" "$D"
+  box_bot
 }
 
-# ---------------------------------------------------------------------
-#  Progress
-# ---------------------------------------------------------------------
-progress_bar() {
-  local done=$1 total=$2 width=30 filled k out=''
-  filled=$(( done * width / total ))
-  for ((k = 0; k < width; k++)); do
-    if (( k < filled )); then out+='▓'; else out+='░'; fi
+boot_anim() {
+  local line
+  for line in \
+    "linking to the panel database" \
+    "checking the docker engine" \
+    "loading the wings runtime" \
+    "preparing tls material" \
+    "arming the live log stream"
+  do
+    printf '   %s✓%s  %s%s%s\n' "$GR" "$R" "$D" "$line" "$R"
+    [[ "$ANIM" == "1" ]] || sleep 0.10
   done
-  printf '  %s%s%s %s%3d%%%s %s%d/%d%s' \
-    "$C_BL" "$out" "$C_RESET" \
-    "$C_DIM" "$((done * 100 / total))" "$C_RESET" \
-    "$C_DIM" "$done" "$total" "$C_RESET"
+  say ""
 }
 
-step_head() {
-  local title=$1 pct=$(( (STEP_NO - 1) * 100 / TOTAL_STEPS ))
-  printf '\n  %s◆%s %s%02d%s%s/%s%02d%s  %s%s%s  %s%d%%%s\n' \
-    "$C_CY" "$C_RESET" \
-    "$C_ICE" "$STEP_NO" "$C_DIM" "$C_RESET" "$C_DIM" "$TOTAL_STEPS" "$C_RESET" \
-    "$C_BOLD" "$title" "$C_RESET" "$C_DIM" "$pct" "$C_RESET"
-  printf '  %s\n' "$(grad "$RULE" $((STEP_NO * 3)))"
-}
-
-spinner() {
-  local pid=$1 label=$2
-  local frames=( '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏' )
-  local w=20 seg=6 i=0 pos=0 k bar
-  while kill -0 "$pid" 2>/dev/null; do
-    bar=''
-    for ((k = 0; k < w; k++)); do
-      if (( ((k - pos + w) % w) < seg )); then
-        bar+="${C_ICE}▰"
-      else
-        bar+="${C_NAVY}▱"
-      fi
-    done
-    printf '\r  %s%s%s %s%-28.28s%s %s%s%s %s%3ss%s' \
-      "$C_CY" "${frames[$i]}" "$C_RESET" \
-      "$C_MID" "$label" "$C_RESET" \
-      "$bar" "$C_RESET" \
-      "$C_DIM" "$((SECONDS - CUR_T0))" "$C_RESET"
-    i=$(( (i + 1) % 10 ))
-    pos=$(( (pos + 1) % w ))
-    sleep 0.08
-  done
-  printf '\r\033[K'
-}
-
-run_step() {
-  local title=$1 cmd=$2
-  local log rc=0 dur line
-  STEP_NO=$((STEP_NO + 1))
+spin() {
+  local msg=$1; shift
+  local log rc=0 start=$SECONDS
   log=$(mktemp)
 
-  progress_bar $((STEP_NO - 1)) "$TOTAL_STEPS"
-  step_head "$title"
-
-  CUR_T0=$SECONDS
-  ( eval "$cmd" ) >"$log" 2>&1 &
-  local pid=$!
-
-  if [[ $ANIM -eq 1 ]]; then
-    spinner "$pid" "$title"
+  if [[ "$ANIM" == "1" ]]; then
+    if "$@" >"$log" 2>&1; then rc=0; else rc=$?; fi
   else
-    printf '  %s… working%s\n' "$C_DIM" "$C_RESET"
+    "$@" >"$log" 2>&1 &
+    local pid=$! frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏') i=0
+    tput civis 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null; do
+      printf '\r  %s%s%s  %s%s%s' "${frames[$((i % 10))]}" "$CY" "$R" "$msg" "$R" $'\033[K'
+      i=$((i + 1)); sleep 0.08
+    done
+    wait "$pid" || rc=$?
+    tput cnorm 2>/dev/null || true
+    printf '\r\033[K'
   fi
-
-  wait "$pid" || rc=$?
-  dur=$((SECONDS - CUR_T0))
 
   if [[ $rc -eq 0 ]]; then
-    printf '  %s✔%s %scomplete%s %s· %ss%s\n' "$C_GR" "$C_RESET" "$C_GR" "$C_RESET" "$C_DIM" "$dur" "$C_RESET"
-    while IFS= read -r line; do
-      printf '    %s│%s %s%s%s\n' "$C_NAVY" "$C_RESET" "$C_DIM" "$line" "$C_RESET"
-    done < "$log"
+    ok "${msg} ${D}($((SECONDS - start))s)${R}"
   else
-    printf '  %s✘%s %sfailed%s %s· exit %d · %ss%s\n' "$C_RD" "$C_RESET" "$C_RD" "$C_RESET" "$C_DIM" "$rc" "$dur" "$C_RESET"
-    while IFS= read -r line; do
-      printf '    %s│%s %s%s%s\n' "$C_RD" "$C_RESET" "$C_RD" "$line" "$C_RESET"
-    done < <(tail -n 40 "$log")
-    FAILED+=("$title (exit $rc)")
-    rm -f "$log"
-    return 1
+    fail "$msg"
+    sed 's/^/      /' "$log" | tail -n 15
   fi
   rm -f "$log"
+  return "$rc"
 }
 
-kv() {
-  printf '    %s%-14s%s %s%s%s\n' "$C_DIM" "$1" "$C_RESET" "$C_ICE" "$2" "$C_RESET"
-}
-
-note() {
-  printf '    %s· %s%s\n' "$C_YL" "$1" "$C_RESET"
-}
-
-# ---------------------------------------------------------------------
-#  The two questions
-# ---------------------------------------------------------------------
-clean_fqdn() {
-  local v=$1
-  v="${v#http://}"; v="${v#https://}"; v="${v%%/*}"
-  v="${v,,}"; v="${v// /}"
-  printf '%s' "$v"
-}
-
-valid_fqdn() { [[ $1 =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
-
-ask_fqdn() { # ask_fqdn <label> [default]
-  local label=$1 def=${2:-} v hint=''
-  [[ -n $def ]] && hint=" ${C_DIM}[${def}]${C_RESET}"
-  while :; do
-    printf '  %s❯%s %s%s%s%s: ' \
-      "$C_CY" "$C_RESET" "$C_BOLD" "$label" "$C_RESET" "$hint" >&2
-    printf '%s' "$C_RESET" >&2
-    if ! IFS= read -r v; then
-      printf '\n  %sNo input received, aborting.%s\n\n' "$C_RD" "$C_RESET" >&2
-      exit 1
-    fi
-    v=$(clean_fqdn "$v")
-    [[ -z $v && -n $def ]] && v=$def
-    if [[ -z $v ]]; then
-      printf '  %sA domain is required (e.g. panel.example.com).%s\n' "$C_RD" "$C_RESET" >&2
-      continue
-    fi
-    if valid_fqdn "$v"; then
-      printf '%s' "$v"
-      return 0
-    fi
-    printf '  %sInvalid "%s" — use a name like node.example.com%s\n' "$C_RD" "$v" "$C_RESET" >&2
+bar() { # <percent> [label]
+  local pct=$1 label=${2:-} width=38 filled i out="" grad
+  (( pct > 100 )) && pct=100
+  (( pct < 0 )) && pct=0
+  filled=$(( pct * width / 100 ))
+  for ((i = 0; i < width; i++)); do
+    if (( i < filled )); then out+="█"; else out+="░"; fi
   done
+  grad="$GR"; (( pct < 60 )) && grad="$IB"; (( pct < 25 )) && grad="$BL"
+  printf '  %s%s%s %3d%%  %s%s%s\n' "$grad" "$out" "$R" "$pct" "$D" "$label" "$R"
 }
 
-wizard() {
-  local guess='' bar
+# ------------------------------- HELPERS -------------------------------------
+need_root() {
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || die "Run me as root:  sudo ./$(basename "$0")"
+}
 
-  bar=$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 3)
-  printf '\n  %s╭%s╮%s\n' "$C_DEEP" "$bar" "$C_RESET"
-  box_title '◆  SETUP  ·  two answers, then fully automatic'
-  box_kv 'Pass' '01 panel  →  02 node'
+have() { command -v "$1" >/dev/null 2>&1; }
 
-  printf '  %s├%s┤%s\n' "$C_DEEP" "$bar" "$C_RESET"
-  box_kv '01  panel' 'Where does the panel live?'
+# Prompt UI:  TITLE / hint line / default / >> cursor
+# Everything except the answer goes to stderr, so "var=$(ask ...)" stays clean.
+_prompt_head() { # <title> <hint> <default>
+  local title=$1 hint=${2:-} def=${3:-}
+  {
+    printf '\n  %s▌%s %s%s%s\n' "$BL" "$R" "$IB$B" "$title" "$R"
+    if [[ -n "$hint" ]]; then
+      printf '  %s▌%s  %s%s%s\n' "$BL" "$R" "$D" "$hint" "$R"
+    fi
+    if [[ -n "$def" ]]; then
+      printf '  %s▌%s  %senter = %s%s%s\n' "$BL" "$R" "$D" "$CY" "$def" "$R"
+    fi
+  } >&2
+}
 
-  # a local panel usually already knows its own public address
-  if [[ -f /var/www/pterodactyl/.env ]] && grep -q '^APP_URL=' /var/www/pterodactyl/.env; then
-    guess=$(clean_fqdn "$(grep -m1 '^APP_URL=' /var/www/pterodactyl/.env \
-      | cut -d= -f2- | tr -d '"' | tr -d "'" | tr -d ' ')")
+ask() { # ask <title> <hint> [default]
+  local title=$1 hint=${2:-} def=${3:-} ans
+  _prompt_head "$title" "$hint" "$def"
+  printf '  %s▌%s  %s%s>>%s ' "$BL" "$R" "$CY" "$B" "$R" >&2
+  read -r ans <"$TTY_SRC" || ans=""
+  printf '%s' "${ans:-$def}"
+}
+
+confirm() { # confirm <title> <question> [default]
+  local title=$1 question=${2:-} def=${3:-n} ans hint
+  if [[ $def == y ]]; then hint='Y/n'; else hint='y/N'; fi
+  _prompt_head "$title" "$question" ""
+  printf '  %s▌%s  %s%s>>%s %s[%s]%s ' "$BL" "$R" "$CY" "$B" "$R" "$D" "$hint" "$R" >&2
+  read -r ans <"$TTY_SRC" || ans=""
+  ans=${ans:-$def}
+  [[ ${ans,,} == y || ${ans,,} == yes ]]
+}
+
+install_pkg() {
+  if have apt-get; then DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" >/dev/null 2>&1
+  elif have dnf; then dnf install -y "$@" >/dev/null 2>&1
+  elif have yum; then yum install -y "$@" >/dev/null 2>&1
+  else return 1; fi
+}
+
+port_owner_pids() { # <port> -> pids listening on tcp <port>
+  local p=$1
+  if have ss; then
+    ss -ltnp "sport = :${p}" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+  elif have lsof; then
+    lsof -ti:"${p}" -sTCP:LISTEN 2>/dev/null | sort -u
   fi
-  [[ -n ${KTS_PANEL_URL:-} ]] && guess=$(clean_fqdn "$KTS_PANEL_URL")
-
-  PANEL_FQDN=$(ask_fqdn '     panel fqdn' "$guess")
-  printf '     %s✔%s %s%s%s\n' "$C_GR" "$C_RESET" "$C_ICE" "$PANEL_FQDN" "$C_RESET"
-
-  printf '  %s├%s┤%s\n' "$C_DEEP" "$bar" "$C_RESET"
-  box_kv '02  node' 'Which domain is this node?'
-  NODE_FQDN=$(ask_fqdn '     node fqdn')
-  printf '     %s✔%s %s%s%s\n' "$C_GR" "$C_RESET" "$C_ICE" "$NODE_FQDN" "$C_RESET"
-
-  printf '  %s╰%s╯%s\n' "$C_DEEP" "$bar" "$C_RESET"
 }
 
-# ---------------------------------------------------------------------
-#  Panel helpers
-# ---------------------------------------------------------------------
-norm_url() {
-  local u=$1
-  [[ -z $u ]] && return 0
-  u="${u#http://}"; u="${u#https://}"; u="${u%/}"
-  printf 'https://%s' "$u"
-}
-
-url_host() { # url_host <url> -> host[:port] only
-  local h=$1
-  h="${h#http://}"; h="${h#https://}"
-  printf '%s' "${h%%/*}"
-}
-
-# HTTP status the panel Application API returns for <base-url> (000 = no answer)
-panel_status() {
-  local u=${1%/} code
-  code=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' \
-    -H "Authorization: Bearer ${API_KEY:-kts}" \
-    -H 'Accept: application/json' \
-    "$u/api/application/nodes?per_page=1" 2>/dev/null) || code=000
-  printf '%s' "${code:-000}"
-}
-
-# The Pterodactyl installation on this machine, if there is one
-find_panel_dir() {
-  local d
-  for d in /var/www/pterodactyl /var/www/ptero /srv/pterodactyl /opt/pterodactyl /var/www/html /home/pterodactyl/panel; do
-    [[ -f $d/artisan && -f $d/vendor/autoload.php ]] && { printf '%s' "$d"; return 0; }
+free_port() { # <port>  (never touches docker's own processes)
+  local p=$1 pid comm
+  systemctl stop wings >/dev/null 2>&1 || true
+  for pid in $(port_owner_pids "$p"); do
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null || true)
+    case "$comm" in
+      dockerd | containerd | docker-proxy)
+        warn "port ${p} is published by docker (${comm} ${pid}) — left alone"
+        ;;
+      *)
+        kill -9 "$pid" 2>/dev/null || true
+        ;;
+    esac
   done
-  for d in /var/www/*/artisan /var/www/*/*/artisan /srv/*/artisan; do
-    [[ -f $d ]] || continue
-    d=${d%/artisan}
-    [[ -f $d/vendor/autoload.php ]] && { printf '%s' "$d"; return 0; }
-  done
+  sleep 1
+  if [[ -z "$(port_owner_pids "$p")" ]]; then return 0; fi
   return 1
 }
 
-php_bin() {
-  local p
-  for p in php php8.4 php8.3 php8.2 php8.1 php8.0 php7.4; do
-    command -v "$p" >/dev/null 2>&1 && { printf '%s' "$p"; return 0; }
-  done
-  return 1
-}
-
-# ---------------------------------------------------------------------
-#  Local panel: create location + node + config.yml with the panel's own code
-# ---------------------------------------------------------------------
-local_panel_create() {
-  local dir=$PANEL_DIR php script out state
-  php=$(php_bin) || { echo "ERROR: php is not available on this machine."; return 1; }
-  [[ -f $dir/artisan ]] || { echo "ERROR: no Pterodactyl installation at $dir."; return 1; }
-
-  mkdir -p /etc/pterodactyl "$CERT_DIR"
-  if [[ -f $CFG ]]; then
-    local bak="${CFG}.backup-$(date +%Y%m%d-%H%M%S)"
-    cp -a "$CFG" "$bak"
-    echo "Backup: $bak"
+# the panel's display name lives in .env (APP_NAME) and is cached by Laravel
+rebrand_panel() {
+  local envf="$PANEL_DIR/.env"
+  [[ -f "$envf" ]] || return 1
+  [[ -f "$envf.kts.bak" ]] || cp "$envf" "$envf.kts.bak" 2>/dev/null || true
+  if grep -q '^APP_NAME=' "$envf"; then
+    sed -i "s|^APP_NAME=.*|APP_NAME=\"${BRAND}\"|" "$envf"
+  else
+    printf 'APP_NAME="%s"\n' "$BRAND" >>"$envf"
   fi
-
-  script=$(mktemp /tmp/kts-panel-XXXXXX.php)
-  cat >"$script" <<'PHP'
-<?php
-$args = array_slice($argv, 1, 15);
-if (count($args) < 15) { fwrite(STDERR, "missing arguments\n"); exit(2); }
-list($dir, $fqdn, $remote, $name, $desc, $mem, $disk, $upload, $sftp, $daemon, $cert, $key, $locShort, $locLong, $cfgPath) = $args;
-
-if (!is_file($dir . '/vendor/autoload.php')) { fwrite(STDERR, "panel not found at $dir\n"); exit(3); }
-
-require $dir . '/vendor/autoload.php';
-$app = require $dir . '/bootstrap/app.php';
-$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-
-function kts_has(string $col): bool
-{
-    try {
-        return Illuminate\Support\Facades\Schema::hasColumn('nodes', $col);
-    } catch (Throwable $e) {
-        return false;
-    }
-}
-
-function kts_service_config($app, $node)
-{
-    $classes = [
-        'App\Services\Nodes\NodeConfigurationService',
-        'Pterodactyl\Services\Nodes\NodeConfigurationService',
-        'App\Services\Nodes\NodeCreationService',
-    ];
-    foreach ($classes as $cls) {
-        if (!class_exists($cls)) {
-            continue;
-        }
-        try {
-            $svc = $app->make($cls);
-        } catch (Throwable $e) {
-            continue;
-        }
-        foreach (['handle', '__invoke', 'getConfiguration'] as $m) {
-            if (!method_exists($svc, $m)) {
-                continue;
-            }
-            try {
-                $out = $svc->$m($node);
-                if (is_array($out) && !empty($out)) {
-                    return $out;
-                }
-            } catch (Throwable $e) {
-                // try the next method
-            }
-        }
-    }
-    return null;
-}
-
-$loc = App\Models\Location::where('short', $locShort)->first();
-if (!$loc) {
-    $loc = App\Models\Location::create(['short' => $locShort, 'long' => $locLong]);
-    echo "created location {$loc->short} (id {$loc->id})\n";
-} else {
-    echo "using location {$loc->short} (id {$loc->id})\n";
-}
-
-$node = App\Models\Node::where('fqdn', $fqdn)->first();
-$new = false;
-if (!$node) {
-    $new = true;
-    $node = new App\Models\Node();
-    $node->uuid = (string) Illuminate\Support\Str::uuid();
-    if (kts_has('daemon_token')) {
-        $node->daemon_token = Illuminate\Support\Str::random(64);
-    }
-    if (kts_has('daemon_token_id')) {
-        $node->daemon_token_id = Illuminate\Support\Str::random(16);
-    }
-}
-
-$node->name = $name;
-if (kts_has('description')) {
-    $node->description = $desc;
-}
-$node->location_id = $loc->id;
-$node->fqdn = $fqdn;
-$node->scheme = 'https';
-if (kts_has('behind_proxy')) {
-    $node->behind_proxy = true;
-}
-if (kts_has('public')) {
-    $node->public = true;
-}
-if (kts_has('maintenance_mode')) {
-    $node->maintenance_mode = false;
-}
-$node->memory = (int) $mem;
-if (kts_has('memory_overallocate')) {
-    $node->memory_overallocate = 0;
-}
-$node->disk = (int) $disk;
-if (kts_has('disk_overallocate')) {
-    $node->disk_overallocate = 0;
-}
-if (kts_has('upload_size')) {
-    $node->upload_size = (int) $upload;
-}
-$node->daemon_sftp = (int) $sftp;
-$node->daemon_listen = (int) $daemon;
-$node->save();
-echo ($new ? "created node" : "updated node") . " {$node->name} (id {$node->id}) fqdn {$node->fqdn}\n";
-
-$config = kts_service_config($app, $node);
-if (!is_array($config) || empty($config)) {
-    $config = [
-        'debug' => false,
-        'uuid' => $node->uuid,
-        'token' => (string) $node->daemon_token,
-        'api' => [
-            'host' => '0.0.0.0',
-            'port' => (int) $daemon,
-            'ssl' => ['enabled' => true, 'cert' => $cert, 'key' => $key],
-            'disable_remote_download' => false,
-        ],
-        'system' => [
-            'data' => '/var/lib/pterodactyl/volumes',
-            'sftp' => ['bind_port' => (int) $sftp],
-        ],
-        'allowed_mounts' => [],
-        'remote' => $remote,
-    ];
-    if (kts_has('daemon_token_id') && !empty($node->daemon_token_id)) {
-        $config = [
-            'debug' => false,
-            'uuid' => $node->uuid,
-            'token_id' => $node->daemon_token_id,
-        ] + $config;
-    }
-    echo "wings config built from the node record\n";
-} else {
-    echo "wings config built by the panel\n";
-}
-
-if (empty($config['uuid']) || empty($config['token'])) {
-    fwrite(STDERR, "the panel did not return a usable node token\n");
-    exit(4);
-}
-
-@mkdir(dirname($cfgPath), 0755, true);
-file_put_contents($cfgPath, Symfony\Component\Yaml\Yaml::dump($config, 12, 2));
-@chmod($cfgPath, 0600);
-
-echo "config written: $cfgPath\n";
-echo "KTS_STATE={$loc->id}:{$node->id}\n";
-PHP
-
-  out=$( cd "$dir" && "$php" "$script" \
-    "$dir" "$NODE_FQDN" "https://$PANEL_FQDN" "$NODE_NAME" "$NODE_DESC" \
-    "$NODE_MEMORY_MB" "$NODE_DISK_MB" "$NODE_UPLOAD_MB" "$NODE_SFTP_PORT" \
-    "$NODE_DAEMON_PORT" "$CERT_FILE" "$KEY_FILE" "$LOC_SHORT" "$LOC_LONG" "$CFG" 2>&1 )
-  rm -f "$script"
-
-  state=$(printf '%s\n' "$out" | grep -m1 '^KTS_STATE=')
-  if [[ -z $state ]]; then
-    printf '%s\n' "$out" | tail -n 25
-    echo "ERROR: the local panel could not create the node."
-    return 1
-  fi
-
-  LOC_ID=${state#KTS_STATE=}
-  LOC_ID=${LOC_ID%%:*}
-  NODE_ID=${state##*:}
-  printf 'NODE_ID=%s\nLOC_ID=%s\n' "$NODE_ID" "$LOC_ID" > "$STATE_FILE"
-
-  printf '%s\n' "$out" | grep -v '^KTS_STATE='
-  grep -qE '^(uuid|token):' "$CFG" && echo "node token present in $CFG"
-  echo "panel node: name=$NODE_NAME fqdn=$NODE_FQDN port=$NODE_DAEMON_PORT memory=128G disk=70G"
-}
-
-# ---------------------------------------------------------------------
-#  Remote panel fallback (API)
-# ---------------------------------------------------------------------
-ensure_api_key() {
-  [[ -n $API_KEY ]] && return 0
-  local p='' script
-  p=$(find_panel_dir 2>/dev/null) || p=''
-  [[ -z $p ]] && return 1
-  [[ -f $p/artisan && -f $p/vendor/autoload.php ]] || return 1
-  command -v php >/dev/null 2>&1 || return 1
-
-  script=$(mktemp /tmp/kts-key-XXXXXX.php)
-  cat >"$script" <<'PHP'
-<?php
-$dir = $argv[1];
-require $dir . '/vendor/autoload.php';
-$app = require $dir . '/bootstrap/app.php';
-$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-$user = App\Models\User::where('root_admin', 1)->first();
-if (!$user) { fwrite(STDERR, "no root admin\n"); exit(1); }
-$token = Illuminate\Support\Str::random(60);
-$key = App\Models\ApiKey::create([
-    'user_id'    => $user->id,
-    'key_type'   => App\Models\ApiKey::TYPE_APPLICATION,
-    'identifier' => Illuminate\Support\Str::random(16),
-    'token'      => $token,
-    'allowed_ips'=> [],
-    'memo'       => 'KTS node setup',
-]);
-echo $key->identifier . $token;
-PHP
-
-  API_KEY=$( cd "$p" && php "$script" "$p" 2>/dev/null | tr -d '\r\n' )
-  rm -f "$script"
-  [[ ${#API_KEY} -gt 30 ]] || { API_KEY=''; return 1; }
-
-  mkdir -p /root/.kts && chmod 700 /root/.kts
-  printf '%s\n' "$API_KEY" > /root/.kts/panel.key
-  chmod 600 /root/.kts/panel.key
-  KEY_SOURCE='created on this server (/root/.kts/panel.key)'
+  case "$PANEL_RUNNER" in
+    runuser) runuser -u "$PANEL_USER" -- php "$PANEL_DIR/artisan" config:clear >/dev/null 2>&1 || true ;;
+    sudo)    sudo -n -u "$PANEL_USER" -- php "$PANEL_DIR/artisan" config:clear >/dev/null 2>&1 || true ;;
+    *)       php "$PANEL_DIR/artisan" config:clear >/dev/null 2>&1 || true ;;
+  esac
   return 0
 }
 
-api_call() { # api_call METHOD PATH [BODY]
-  local m=$1 p=$2 b=${3:-}
-  if [[ -n $b ]]; then
-    curl -fsS --max-time 25 -X "$m" \
-      -H "Authorization: Bearer $API_KEY" -H 'Accept: application/json' \
-      -H 'Content-Type: application/json' -d "$b" "$API_URL$p"
+# --------------------------------- TLS ---------------------------------------
+CERT_DIR="${KTS_CERT_DIR:-/etc/certs}"
+CERT_KEY="$CERT_DIR/privkey.pem"
+CERT_FULLCHAIN="$CERT_DIR/fullchain.pem"
+
+make_selfsigned_cert() {
+  mkdir -p "$CERT_DIR" || return 1
+  (
+    cd "$CERT_DIR" || exit 1
+    openssl req -new -newkey rsa:4096 -days 3650 -nodes -x509 \
+      -subj "/C=NA/ST=NA/L=NA/O=NA/CN=Generic SSL Certificate" \
+      -keyout privkey.pem \
+      -out fullchain.pem
+  ) >/dev/null 2>&1 || return 1
+  chmod 600 "$CERT_KEY" 2>/dev/null || true
+  chmod 644 "$CERT_FULLCHAIN" 2>/dev/null || true
+  [[ -s "$CERT_KEY" && -s "$CERT_FULLCHAIN" ]]
+}
+
+# ==============================================================================
+banner
+boot_anim
+need_root
+export DEBIAN_FRONTEND=noninteractive
+
+step "PRE-FLIGHT"
+spin "Installing required tools (jq, openssl, ca-certificates, curl, tar)" \
+  install_pkg jq openssl ca-certificates curl tar || true
+have jq || die "jq is missing and could not be installed."
+have openssl || die "openssl is missing and could not be installed."
+ok "jq $(jq --version)"
+ok "openssl $(openssl version 2>/dev/null | awk '{print $2}')"
+
+# find the panel
+if [[ -f "$PANEL_DIR/artisan" ]]; then
+  ok "Panel found: ${PANEL_DIR}"
+else
+  warn "No panel at ${PANEL_DIR}"
+  for c in /var/www/pterodactyl /var/www/html/pterodactyl /srv/pterodactyl /var/www/pterodactyl-panel; do
+    if [[ -f "$c/artisan" ]]; then PANEL_DIR="$c"; ok "Panel found: ${PANEL_DIR}"; break; fi
+  done
+fi
+if [[ ! -f "$PANEL_DIR/artisan" ]]; then
+  alt=$(ask "PANEL DIRECTORY" "Full path to the panel folder" "/var/www/pterodactyl")
+  PANEL_DIR=${alt%/}
+  [[ -f "$PANEL_DIR/artisan" ]] || die "No panel (artisan) at $PANEL_DIR"
+fi
+
+have php || die "PHP CLI not found. Install php-cli (the panel host normally has it)."
+ok "PHP $(php -r 'echo PHP_VERSION;')"
+
+PANEL_USER=$(stat -c '%U' "$PANEL_DIR" 2>/dev/null || echo www-data)
+ok "Panel runs as user: ${PANEL_USER}"
+
+PANEL_RUNNER=""
+if have runuser; then PANEL_RUNNER="runuser"
+elif have sudo; then PANEL_RUNNER="sudo"
+else warn "Neither runuser nor sudo found — the panel bridge will run as root."
+fi
+
+# panel URL from .env (used for display + wings 'remote')
+PANEL_ENV_URL=""
+if [[ -f "$PANEL_DIR/.env" ]]; then
+  PANEL_ENV_URL=$(grep -E '^APP_URL=' "$PANEL_DIR/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"' || true)
+fi
+
+# ==============================================================================
+step "PANEL DETAILS"
+panel_input=$(ask "PANEL FQDN" "e.g. panel.example.com" "${PANEL_ENV_URL:-}")
+[[ -n "$panel_input" ]] || die "Panel FQDN is required."
+panel_input=${panel_input#http://}; panel_input=${panel_input#https://}; panel_input=${panel_input%/}
+PANEL_SCHEME="https"
+if confirm "PANEL PROTOCOL" "Is the panel served over plain http (no SSL)?" n; then PANEL_SCHEME="http"; fi
+PANEL_URL="${PANEL_SCHEME}://${panel_input}"
+ok "Panel URL: ${CY}${PANEL_URL}${R}"
+
+# ==============================================================================
+step "PANEL BRANDING"
+if confirm "PANEL NAME" "Rename the panel to \"${BRAND}\" (APP_NAME) and clear the config cache?" y; then
+  if spin "Branding the panel as ${BRAND}" rebrand_panel; then
+    ok "Panel name: ${CY}${BRAND}${R}  ${D}(backup: .env.kts.bak)${R}"
   else
-    curl -fsS --max-time 25 -X "$m" \
-      -H "Authorization: Bearer $API_KEY" -H 'Accept: application/json' "$API_URL$p"
+    warn "Could not update APP_NAME — the panel keeps its current name."
+  fi
+else
+  ok "Panel name left unchanged."
+fi
+
+# ==============================================================================
+step "NODE DETAILS"
+NODE_FQDN=$(ask "NODE FQDN" "e.g. wings.example.com" "")
+NODE_FQDN=${NODE_FQDN#http://}; NODE_FQDN=${NODE_FQDN#https://}; NODE_FQDN=${NODE_FQDN%/}
+[[ -n "$NODE_FQDN" ]] || die "Node FQDN is required."
+
+box_top
+_bline "PLANNED BUILD" "$B$IB"
+box_mid
+_bline "location    ${LOCATION_NAME}  (${LOCATION_SHORT})"
+_bline "node        ${NODE_NAME}"
+_bline "fqdn        ${NODE_FQDN}"
+_bline "memory      ${NODE_RAM} MB"
+_bline "disk        ${NODE_DISK} MB"
+_bline "ports       ${NODE_PORTS}"
+_bline "panel       ${PANEL_DIR}"
+box_bot
+
+# ==============================================================================
+step "DNS / PROXY"
+ok "DNS for ${NODE_FQDN} is assumed to point at this machine."
+
+BEHIND_PROXY=false
+NODE_SCHEME="https"
+if confirm "PROXY MODE" "Is wings behind a proxy/tunnel (Cloudflare etc.)?" n; then
+  BEHIND_PROXY=true
+  NODE_SCHEME="http"
+  ok "Node registered behind_proxy (the tunnel terminates SSL)."
+else
+  ok "Node registered as direct https — a self-signed certificate will be created."
+fi
+
+say ""
+if ! confirm "CREATE NODE" "Proceed with creation now?" y; then
+  warn "Cancelled. Nothing was changed."
+  exit 0
+fi
+
+# ==================== DOCKER NETWORK / POOL HELPERS ==========================
+# Wings always wants its container network (pterodactyl_nw) on 172.18.0.0/16.
+# If that range is already taken by a leftover wings network, a compose stack or
+# Docker's own automatic pool, wings dies with:
+#   failed to configure docker environment ... Pool overlaps with other one
+WINGS_NET_NAME="pterodactyl_nw"
+WINGS_SUBNET_DEFAULT="172.18.0.0/16"
+WINGS_SUBNET_CANDIDATES="172.31.0.0/24 172.30.0.0/24 172.29.0.0/24 10.250.0.0/24 10.251.0.0/24 10.252.0.0/24 10.253.0.0/24 10.254.0.0/24"
+DOCKER_DAEMON_CHANGED=0
+
+ensure_docker_daemon() {
+  local f=/etc/docker/daemon.json before
+  DOCKER_DAEMON_CHANGED=0
+  mkdir -p /etc/docker
+  before=$(mktemp)
+  if [[ -f $f ]]; then cp "$f" "$before" 2>/dev/null || : >"$before"; else : >"$before"; fi
+
+  if [[ ! -s $f ]]; then
+    cat >"$f" <<'JSON'
+{
+  "log-driver": "local",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "storage-driver": "overlay2",
+  "live-restore": true,
+  "default-address-pools": [
+    { "base": "10.200.0.0/16", "size": 24 },
+    { "base": "10.201.0.0/16", "size": 24 }
+  ]
+}
+JSON
+  elif have jq; then
+    if jq '. + {
+          "log-driver": (. ["log-driver"] // "local"),
+          "default-address-pools": [
+            { "base": "10.200.0.0/16", "size": 24 },
+            { "base": "10.201.0.0/16", "size": 24 }
+          ]
+        }' "$f" >"$f.kts" 2>/dev/null; then
+      mv "$f.kts" "$f"
+    else
+      rm -f "$f.kts"
+    fi
+    # a docker0 bridge sitting inside the wings range is the same conflict
+    if grep -q '172\.18\.' "$f" 2>/dev/null; then
+      if jq '.bip = "172.17.0.1/16"' "$f" >"$f.kts" 2>/dev/null; then
+        mv "$f.kts" "$f"
+      else
+        rm -f "$f.kts"
+      fi
+    fi
+  fi
+
+  cmp -s "$before" "$f" || DOCKER_DAEMON_CHANGED=1
+  rm -f "$before"
+  return 0
+}
+
+docker_wait() {
+  systemctl enable docker >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 40); do
+    if docker info >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+net_prefix_of() { # 172.18.0.0/16 -> "172.18."   172.31.0.0/24 -> "172.31.0."
+  local base=${1%/*} bits=${1#*/}
+  if [[ ${bits:-24} -le 16 ]]; then
+    printf '%s.' "$(printf '%s' "$base" | cut -d. -f1-2)"
+  else
+    printf '%s.' "$(printf '%s' "$base" | cut -d. -f1-3)"
   fi
 }
 
-json_ids() { # json_ids <fqdn>  -> node id matching the FQDN
-  python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-want = sys.argv[1].lower()
-for n in d.get("data", []):
-    a = n.get("attributes", {})
-    if str(a.get("fqdn", "")).lower() == want:
-        print(a.get("id"))
-        break
-' "$1"
+gateway_for() { printf '%s.1' "$(printf '%s' "${1%/*}" | cut -d. -f1-3)"; }
+
+subnet_in_use() { # host addresses, routes and existing docker networks
+  local cidr=$1 pfx re
+  [[ -n "$cidr" ]] || return 1
+  pfx=$(net_prefix_of "$cidr")
+  [[ -n "$pfx" ]] || return 1
+  re=${pfx//./\\.}
+  ip -o addr show 2>/dev/null | grep -Eq "inet ${re}" && return 0
+  ip -o route show 2>/dev/null | grep -Eq "${re}" && return 0
+  if docker network ls -q 2>/dev/null | grep -q .; then
+    docker network inspect $(docker network ls -q 2>/dev/null) 2>/dev/null \
+      | grep -Eq "\"Subnet\": \"${re}" && return 0
+  fi
+  return 1
 }
 
-api_panel_node() {
-  if [[ -z $API_KEY ]]; then
-    echo "No panel Application API key and no local panel installation."
-    if [[ -f $CFG ]]; then
-      echo "Existing $CFG is kept — the node will not be re-created."
-      return 0
-    fi
-    echo "Create the node in the panel, paste its config to $CFG and re-run."
-    echo "Panel values: name=$NODE_NAME fqdn=$NODE_FQDN daemon=$NODE_DAEMON_PORT sftp=$NODE_SFTP_PORT"
-    echo "              upload=${NODE_UPLOAD_MB}MB memory=${NODE_MEMORY_MB}MB disk=${NODE_DISK_MB}MB"
-    echo "              description=\"$NODE_DESC\""
-    echo "To automate it: export KTS_API_KEY=ptla_… and run again."
+pick_wings_subnet() {
+  local c
+  for c in $WINGS_SUBNET_CANDIDATES; do
+    if ! subnet_in_use "$c"; then printf '%s' "$c"; return 0; fi
+  done
+  printf '%s' "10.254.0.0/24"
+}
+
+strip_docker_block() { # drop any existing top-level docker: block
+  awk '
+    /^docker:[[:space:]]*$/ { skip = 1; next }
+    skip && /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = 0 }
+    skip { next }
+    { print }
+  ' "$1"
+}
+
+apply_docker_network() { # <config.yml> <subnet> <gateway>
+  local cfg=$1 subnet=$2 gw=$3 tmp
+  [[ -f "$cfg" ]] || return 1
+  tmp=$(mktemp)
+  strip_docker_block "$cfg" >"$tmp" 2>/dev/null || return 1
+  cat >>"$tmp" <<YAML
+docker:
+  network:
+    interface: ${gw}
+    name: ${WINGS_NET_NAME}
+    network_mode: ${WINGS_NET_NAME}
+    driver: bridge
+    is_internal: false
+    enable_icc: true
+    network_mtu: 1500
+    interfaces:
+      v4:
+        subnet: ${subnet}
+        gateway: ${gw}
+YAML
+  umask 077
+  install -m 0600 "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  return 0
+}
+
+# Remove the overlap, then prove wings can claim its subnet.
+repair_docker_network() {
+  local cfg="$CONFIG_DIR/config.yml"
+  WINGS_V4_SUBNET=""; WINGS_V4_GATEWAY=""; WINGS_V4_CHANGED=0; WINGS_V4_OLD=""
+
+  systemctl stop wings >/dev/null 2>&1 || true
+  ensure_docker_daemon || true
+  systemctl restart docker >/dev/null 2>&1 || true
+  docker_wait || return 1
+
+  # leftover wings networks from earlier failed starts are the usual culprit
+  docker network rm "$WINGS_NET_NAME" pterodactyl0 >/dev/null 2>&1 || true
+  docker network prune -f >/dev/null 2>&1 || true
+
+  local subnet gw
+  subnet=$(awk '/^[[:space:]]+subnet:[[:space:]]*[0-9]/{print $2; exit}' "$cfg" 2>/dev/null || true)
+  [[ -n "$subnet" ]] || subnet="$WINGS_SUBNET_DEFAULT"
+  gw=$(gateway_for "$subnet")
+
+  if [[ ! -f "$cfg" ]]; then
+    WINGS_V4_SUBNET="$subnet"; WINGS_V4_GATEWAY="$gw"
     return 0
   fi
 
-  local nodes id locs loc_id body
-
-  nodes=$(api_call GET '/api/application/nodes?per_page=100') || {
-    echo "ERROR: the panel API at $API_URL did not answer (HTTP $(panel_status "$API_URL"))."
-    echo "       If the panel opens in your browser, give the script its real address:"
-    echo "       KTS_PANEL_URL=https://panel.example.com KTS_API_KEY=ptla_... bash node-fix.sh"
-    return 1
-  }
-  id=$(printf '%s' "$nodes" | json_ids "$NODE_FQDN")
-
-  # ---- location ------------------------------------------------------
-  locs=$(api_call GET '/api/application/locations?per_page=100' 2>/dev/null) || locs=''
-  loc_id=$(printf '%s' "$locs" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for x in d.get("data", []):
-    a = x.get("attributes", {})
-    if str(a.get("short", "")).upper() == "KTS":
-        print(a.get("id")); break
-')
-
-  if [[ -z $loc_id ]]; then
-    loc_id=$(api_call POST '/api/application/locations' \
-      "{\"short\":\"$LOC_SHORT\",\"long\":\"$LOC_LONG\"}" \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["attributes"]["id"])' 2>/dev/null) || loc_id=''
-    [[ -n $loc_id ]] && echo "Created location $LOC_SHORT — $LOC_LONG (id $loc_id)"
-  else
-    echo "Using location id $loc_id"
-  fi
-
-  if [[ -z $loc_id ]]; then
-    echo "ERROR: could not create or find a location."
-    return 1
-  fi
-
-  # ---- node ----------------------------------------------------------
-  if [[ -n $id ]]; then
-    echo "Node $NODE_FQDN already exists in the panel (id $id) — updating it"
-  else
-    body=$(printf '{"name":"%s","location_id":%s,"fqdn":"%s","scheme":"https","behind_proxy":true,"maintenance_mode":false,"memory":%s,"memory_overallocate":0,"disk":%s,"disk_overallocate":0,"upload_size":%s,"daemon_sftp":%s,"daemon_listen":%s}' \
-      "$NODE_NAME" "$loc_id" "$NODE_FQDN" "$NODE_MEMORY_MB" "$NODE_DISK_MB" \
-      "$NODE_UPLOAD_MB" "$NODE_SFTP_PORT" "$NODE_DAEMON_PORT")
-    id=$(api_call POST '/api/application/nodes' "$body" \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["attributes"]["id"])' 2>/dev/null) || id=''
-    [[ -z $id ]] && { echo "ERROR: the panel rejected the node creation."; return 1; }
-    echo "Created node $NODE_NAME (id $id) on location $loc_id"
-  fi
-
-  api_call PATCH "/api/application/nodes/$id" \
-    "{\"name\":\"$NODE_NAME\",\"fqdn\":\"$NODE_FQDN\",\"description\":\"$NODE_DESC\",\"memory\":$NODE_MEMORY_MB,\"disk\":$NODE_DISK_MB,\"daemon_sftp\":$NODE_SFTP_PORT,\"daemon_listen\":$NODE_DAEMON_PORT,\"upload_size\":$NODE_UPLOAD_MB,\"maintenance_mode\":false,\"behind_proxy\":true}" \
-    >/dev/null 2>&1 || echo "Note: settings update returned a warning (values are already set)."
-
-  # ---- config.yml straight from the panel ----------------------------
-  mkdir -p /etc/pterodactyl
-  if [[ -f $CFG ]]; then
-    local bak="${CFG}.backup-$(date +%Y%m%d-%H%M%S)"
-    cp -a "$CFG" "$bak"
-    echo "Backup: $bak"
-  fi
-  if curl -fsS --max-time 25 -H "Authorization: Bearer $API_KEY" \
-      "$API_URL/api/application/nodes/$id/configuration" -o "$CFG"; then
-    if grep -qE '^(uuid|token):' "$CFG"; then
-      chmod 600 "$CFG"
-      echo "Downloaded config.yml for node $id (token included)"
-    else
-      echo "ERROR: the panel returned something that is not a Wings config."
-      return 1
-    fi
-  else
-    echo "ERROR: could not download the node configuration."
-    return 1
-  fi
-
-  printf 'NODE_ID=%s\nLOC_ID=%s\n' "$id" "$loc_id" > "$STATE_FILE"
-  echo "Panel node: name=$NODE_NAME fqdn=$NODE_FQDN port=$NODE_DAEMON_PORT memory=128G disk=70G"
-}
-
-kts_panel_node() {
-  if [[ $PANEL_MODE == local ]]; then
-    if local_panel_create; then
-      return 0
-    fi
-    echo "Local creation did not finish — falling back to the panel API."
-    [[ -z $API_KEY ]] && return 1
-  fi
-  api_panel_node
-}
-
-# ---------------------------------------------------------------------
-#  Detection — where is the panel, is it here, do we need a key
-# ---------------------------------------------------------------------
-autodetect() {
-  local f k
-
-  PANEL_DIR=$(find_panel_dir 2>/dev/null) || PANEL_DIR=''
-
-  # ---- panel URL: exactly what was typed, nothing guessed -------------
-  if [[ -n $PANEL_FQDN ]]; then
-    API_URL="https://$PANEL_FQDN"
-    PANEL_SOURCE='given by you'
-  else
-    API_URL=''
-    PANEL_SOURCE='not given'
-  fi
-  PANEL_FQDN=$(url_host "$API_URL")
-
-  # ---- is the panel on this machine? ---------------------------------
-  if [[ -n $PANEL_DIR ]]; then
-    PANEL_MODE='local'
-    PANEL_SOURCE="$PANEL_SOURCE — panel on this machine ($PANEL_DIR)"
-  else
-    PANEL_MODE='remote'
-  fi
-
-  # ---- API key (only needed when the panel is elsewhere) -------------
-  API_KEY=${KTS_API_KEY:-${PANEL_API_KEY:-}}
-  [[ -n $API_KEY ]] && KEY_SOURCE='environment'
-  if [[ -z $API_KEY ]]; then
-    for f in /root/.kts/panel.key /etc/kts/panel.key /root/.config/kts/panel.key; do
-      if [[ -r $f ]]; then
-        k=$(tr -d ' \r\n' < "$f")
-        if [[ -n $k ]]; then API_KEY=$k; KEY_SOURCE=$f; break; fi
+  local probe="kts-netcheck-$$" cand cgw found=0
+  if subnet_in_use "$subnet" \
+     || ! docker network create --driver bridge --subnet "$subnet" --gateway "$gw" "$probe" >/dev/null 2>&1; then
+    WINGS_V4_OLD="$subnet"
+    for cand in $WINGS_SUBNET_CANDIDATES; do
+      cgw=$(gateway_for "$cand")
+      if subnet_in_use "$cand"; then continue; fi
+      if docker network create --driver bridge --subnet "$cand" --gateway "$cgw" "$probe" >/dev/null 2>&1; then
+        apply_docker_network "$cfg" "$cand" "$cgw" || return 1
+        subnet="$cand"; gw="$cgw"; WINGS_V4_CHANGED=1; found=1
+        break
       fi
     done
+    [[ $found -eq 1 ]] || return 1
   fi
-  if [[ -z $API_KEY && $PANEL_MODE != local ]]; then
-    ensure_api_key >/dev/null 2>&1 || true
-  fi
-  [[ -z $KEY_SOURCE ]] && KEY_SOURCE='none'
+  docker network rm "$probe" >/dev/null 2>&1 || true
+
+  WINGS_V4_SUBNET="$subnet"; WINGS_V4_GATEWAY="$gw"
+  return 0
 }
 
-show_plan() {
-  local mode='fresh build' cert='create' keyrow
-  [[ -x $WINGS_BIN || -f $CFG ]] && mode='repair + rebuild'
-  [[ -f $CERT_FILE && -f $KEY_FILE && $NODE_NEW_CERT -eq 0 ]] && cert='keep existing'
+# ==============================================================================
+step "WINGS INSTALL (first)"
 
-  if [[ $PANEL_MODE == local ]]; then
-    keyrow='not needed — created from the panel files'
-  elif [[ -n $API_KEY ]]; then
-    keyrow="ready — $KEY_SOURCE"
-  else
-    keyrow='not found — manual node creation'
-  fi
+if have docker && docker info >/dev/null 2>&1; then
+  ok "Docker already present: $(docker --version)"
+else
+  spin "Installing Docker" bash -c 'curl -fsSL https://get.docker.com | sh' \
+    || die "Docker install failed."
+fi
+systemctl enable --now docker >/dev/null 2>&1 || true
+ok "Docker: $(docker --version 2>/dev/null || echo unknown)"
 
-  printf '\n'
-  box_top
-  box_title 'DETECTED · PLAN'
-  printf '  %s│%s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 5)" "$C_RESET"
-  box_kv 'Panel'      "$PANEL_FQDN"
-  box_kv 'Panel mode' "$([[ $PANEL_MODE == local ]] && echo "local — node created on this machine" || echo 'remote — panel API')"
-  box_kv 'API key'    "$keyrow"
-  box_kv 'Node FQDN'  "$NODE_FQDN"
-  box_kv 'Node name'  "$NODE_NAME"
-  box_kv 'Location'   "$LOC_SHORT — $LOC_LONG"
-  box_kv 'Daemon'     "port $NODE_DAEMON_PORT → wings $WINGS_PORT"
-  box_kv 'SFTP'       "port $NODE_SFTP_PORT"
-  box_kv 'Upload'     "${NODE_UPLOAD_MB} MB"
-  box_kv 'RAM / disk' '128 GB / 70 GB'
-  box_kv 'TLS'        "self-signed ($cert)"
-  box_kv 'Mode'       "$mode"
-  box_bot
-  printf '\n'
+ensure_docker_daemon || true
+if [[ "$DOCKER_DAEMON_CHANGED" == "1" ]]; then
+  systemctl restart docker >/dev/null 2>&1 || true
+  ok "Docker daemon tuned (pools moved off 172.18.0.0/16)"
+else
+  ok "Docker daemon.json kept as-is"
+fi
+docker_wait || die "Docker did not start."
+
+mkdir -p "$CONFIG_DIR" "$DATA_DIR/volumes" "$DATA_DIR/archives" /run/wings
+chmod 700 "$CONFIG_DIR"
+
+case "$(uname -m)" in
+  x86_64 | amd64) WINGS_ARCH="amd64" ;;
+  aarch64 | arm64) WINGS_ARCH="arm64" ;;
+  *) die "Unsupported CPU arch: $(uname -m)" ;;
+esac
+
+wings_dl() {
+  local tmp; tmp=$(mktemp -d)
+  curl -fsSL -o "$tmp/wings" \
+    "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_${WINGS_ARCH}" || return 1
+  install -m 0755 "$tmp/wings" "$WINGS_BIN"
+  rm -rf "$tmp"
 }
+spin "Downloading latest Wings (${WINGS_ARCH})" wings_dl || die "Could not download the Wings binary."
+ok "Wings binary installed: ${WINGS_BIN} ($(du -h "$WINGS_BIN" 2>/dev/null | cut -f1))"
 
-# ---------------------------------------------------------------------
-#  Step 1 — preflight
-# ---------------------------------------------------------------------
-kts_preflight() {
-  local os='unknown'
-  [[ -r /etc/os-release ]] && os=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}")
-  echo "OS      : $os"
-  echo "Kernel  : $(uname -r) ($(uname -m))"
-  echo "Memory  : $(awk '/MemTotal/{printf "%.1f GB", $2/1024/1024}' /proc/meminfo 2>/dev/null)"
-  echo "Disk /  : $(df -h / | awk 'NR==2{print $4" free of "$2}')"
-  echo "IPv4    : $(hostname -I 2>/dev/null | awk '{print $1}')"
-  echo "Panel   : $PANEL_FQDN ($PANEL_MODE${PANEL_DIR:+ · $PANEL_DIR})"
-
-  if [[ -x $WINGS_BIN ]]; then
-    echo "Wings   : installed — $(timeout 8 "$WINGS_BIN" --version 2>/dev/null | head -n1)"
-  else
-    echo "Wings   : not installed — will be installed"
-  fi
-
-  if [[ -f $CFG ]]; then
-    echo "Config  : $CFG present (backed up before changes)"
-    grep -m1 '^remote:' "$CFG" 2>/dev/null || true
-  else
-    echo "Config  : will be created for node $NODE_FQDN"
-  fi
-
-  if ss -ltnH 'sport = :8080' 2>/dev/null | grep -q .; then
-    echo "Port 8080: in use — $(ss -ltnpH 'sport = :8080' | head -n1)"
-  else
-    echo "Port 8080: free"
-  fi
-  if ss -ltnH 'sport = :2022' 2>/dev/null | grep -q .; then
-    echo "Port 2022: in use — $(ss -ltnpH 'sport = :2022' | head -n1)"
-  else
-    echo "Port 2022: free"
-  fi
-
-  if command -v docker >/dev/null 2>&1; then
-    echo "Docker  : $(docker --version 2>/dev/null)"
-    docker network inspect pterodactyl_nw \
-      --format 'Network : pterodactyl_nw {{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || echo "Network : pterodactyl_nw not created yet"
-  else
-    echo "Docker  : not installed — will be installed"
-  fi
-}
-
-# ---------------------------------------------------------------------
-#  Step 2 — packages + docker
-# ---------------------------------------------------------------------
-kts_packages() {
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg openssl tar gzip python3 iproute2 util-linux >/dev/null
-
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "Installing Docker…"
-    curl -fsSL https://get.docker.com -o /tmp/kts-get-docker.sh
-    sh /tmp/kts-get-docker.sh --daemon >/dev/null
-    rm -f /tmp/kts-get-docker.sh
-  fi
-
-  systemctl enable --now docker >/dev/null 2>&1 || true
-  docker info >/dev/null || { echo "ERROR: Docker daemon is not running."; return 1; }
-  echo "Docker ready: $(docker --version)"
-}
-
-# ---------------------------------------------------------------------
-#  Step 4 — wings binary + systemd unit
-# ---------------------------------------------------------------------
-kts_wings() {
-  mkdir -p /etc/pterodactyl \
-           /var/lib/pterodactyl/volumes \
-           /var/lib/pterodactyl/archives \
-           /var/log/pterodactyl \
-           /var/run/wings \
-           "$CERT_DIR"
-  chmod 755 /var/lib/pterodactyl /var/lib/pterodactyl/volumes /var/lib/pterodactyl/archives
-
-  if [[ ! -x $WINGS_BIN || ${KTS_FORCE_WINGS:-0} == 1 ]]; then
-    local arch
-    case "$(uname -m)" in
-      x86_64|amd64) arch='amd64' ;;
-      aarch64|arm64) arch='arm64' ;;
-      *) echo "ERROR: unsupported CPU $(uname -m)"; return 1 ;;
-    esac
-    echo "Downloading wings for $arch…"
-    curl -fL --retry 3 --retry-delay 2 -o "$WINGS_BIN" \
-      "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_${arch}" >/dev/null
-    chmod 755 "$WINGS_BIN"
-  fi
-  echo "Wings: $(timeout 10 "$WINGS_BIN" --version 2>/dev/null | head -n1)"
-
-  if [[ ! -f /etc/systemd/system/wings.service ]]; then
-    cat > /etc/systemd/system/wings.service <<'UNIT'
+cat >/etc/systemd/system/wings.service <<'UNIT'
 [Unit]
 Description=Pterodactyl Wings Daemon
 Documentation=https://pterodactyl.io
@@ -947,7 +648,9 @@ PartOf=docker.service
 User=root
 WorkingDirectory=/etc/pterodactyl
 LimitNOFILE=4096
-PIDFile=/var/run/wings/daemon.pid
+PIDFile=/run/wings/daemon.pid
+RuntimeDirectory=wings
+RuntimeDirectoryMode=0755
 ExecStart=/usr/local/bin/wings
 Restart=on-failure
 StartLimitInterval=180
@@ -957,520 +660,435 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 UNIT
-    systemctl daemon-reload
-    systemctl enable wings >/dev/null 2>&1 || true
-    echo "Created /etc/systemd/system/wings.service"
-  else
-    echo "systemd unit already present"
-  fi
+systemctl daemon-reload
+systemctl enable wings >/dev/null 2>&1 || true
+ok "wings.service installed and enabled"
+
+# --------------------------- TLS CERTIFICATE --------------------------------
+step "TLS CERTIFICATE"
+spin "Generating a 10-year self-signed certificate in ${CERT_DIR}" make_selfsigned_cert \
+  || die "openssl could not create the certificate in ${CERT_DIR}"
+ok "fullchain : ${CERT_FULLCHAIN}"
+ok "privkey   : ${CERT_KEY}"
+
+# ===================== PANEL BRIDGE (PHP, no API key) ========================
+HELPER="/tmp/kts-panel-$$.php"
+PANEL_JSON_F=$(mktemp)
+cleanup_all() {
+  cleanup_term
+  rm -f "$HELPER" "$PANEL_JSON_F" /tmp/kts-wings-* 2>/dev/null || true
+}
+trap cleanup_all EXIT
+
+cat >"$HELPER" <<'PHP'
+<?php
+declare(strict_types=1);
+
+use Pterodactyl\Models\Allocation;
+use Pterodactyl\Models\Location;
+use Pterodactyl\Models\Node;
+use Pterodactyl\Services\Locations\LocationCreationService;
+use Pterodactyl\Services\Nodes\NodeCreationService;
+use Symfony\Component\Yaml\Yaml;
+
+$mode = $argv[1] ?? '';
+$args = json_decode($argv[2] ?? '{}', true);
+if (!is_array($args)) {
+    $args = [];
+}
+// passed explicitly because runuser/sudo do not keep the caller's environment
+$panelDir = (string) ($args['panel_dir'] ?? (getenv('KTS_PANEL_DIR') ?: '/var/www/pterodactyl'));
+
+function result(array $data): void
+{
+    echo json_encode($data, JSON_UNESCAPED_SLASHES), PHP_EOL;
+    exit(empty($data['ok']) ? 1 : 0);
 }
 
-# ---------------------------------------------------------------------
-#  Step 5 — TLS certificate (always self-signed, trusted on this machine)
-# ---------------------------------------------------------------------
-kts_certs() {
-  mkdir -p "$CERT_DIR"
-  chmod 700 "$CERT_DIR"
-
-  if ! command -v openssl >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssl >/dev/null
-  fi
-  command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl missing."; return 1; }
-
-  local keep=0
-  if [[ -f $CERT_FILE && -f $KEY_FILE && $NODE_NEW_CERT -eq 0 ]] \
-     && openssl x509 -in "$CERT_FILE" -noout -checkend 604800 >/dev/null 2>&1 \
-     && openssl x509 -in "$CERT_FILE" -noout -text 2>/dev/null | grep -q "DNS:$NODE_FQDN"; then
-    keep=1
-  fi
-
-  if [[ $keep -eq 1 ]]; then
-    echo "Existing certificate kept for $NODE_FQDN"
-  else
-    [[ -f $CERT_FILE ]] && cp -a "$CERT_FILE" "${CERT_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
-    [[ -f $KEY_FILE ]] && cp -a "$KEY_FILE" "${KEY_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
-
-    echo "Creating a self-signed certificate for $NODE_FQDN (wings TLS)"
-    openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -sha256 \
-      -keyout "$KEY_FILE" -out "$CERT_FILE" \
-      -subj "/C=IN/O=KTS Host/CN=${NODE_FQDN}" \
-      -addext "subjectAltName=DNS:${NODE_FQDN}" >/dev/null 2>&1 \
-      || { echo "ERROR: certificate generation failed."; return 1; }
-    echo "Created a self-signed certificate for $NODE_FQDN"
-
-    # make local tools trust it (fixes "verify error 18" on this machine)
-    cp -f "$CERT_FILE" /usr/local/share/ca-certificates/kts-wings.crt
-    update-ca-certificates >/dev/null 2>&1 || true
-    echo "Added the certificate to the system trust store"
-
-    chmod 600 "$KEY_FILE"
-    chmod 644 "$CERT_FILE"
-  fi
-
-  openssl x509 -in "$CERT_FILE" -noout -subject -issuer -enddate 2>/dev/null || true
-  openssl x509 -in "$CERT_FILE" -noout -text 2>/dev/null | grep -A1 'Subject Alternative Name' | tail -n1 || true
-  echo "cert: $CERT_FILE"
-  echo "key : $KEY_FILE"
+function yaml_for(Node $node): string
+{
+    if (method_exists($node, 'getYamlConfiguration')) {
+        return (string) $node->getYamlConfiguration();
+    }
+    $cfg = $node->getConfiguration();
+    if (is_array($cfg)) {
+        return Yaml::dump($cfg, 4, 2, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
+    }
+    return (string) $cfg;
 }
 
-# ---------------------------------------------------------------------
-#  Step 6 — config.yml: remote, daemon port, TLS, SFTP
-# ---------------------------------------------------------------------
-kts_wings_config() {
-  if [[ ! -f $CFG ]]; then
-    echo "No config.yml yet — skipped (node creation did not run)."
-    return 0
-  fi
-
-  cp -a "$CFG" "${CFG}.backup-cfg-$(date +%Y%m%d-%H%M%S)"
-  echo "Backup: ${CFG}.backup-cfg-$(date +%Y%m%d-%H%M%S)"
-
-  python3 - "$CFG" "$CERT_FILE" "$KEY_FILE" "$PANEL_FQDN" "$WINGS_PORT" "$NODE_SFTP_PORT" <<'PY'
-import re, sys
-
-path, cert, key, remote, port, sftp = sys.argv[1:7]
-lines = open(path, encoding="utf-8").read().splitlines()
-
-def ind(s):
-    return len(s) - len(s.lstrip(" "))
-
-def find(name):
-    for i, l in enumerate(lines):
-        if re.match(r"^%s:\s*$" % re.escape(name), l):
-            end = len(lines)
-            for j in range(i + 1, len(lines)):
-                if lines[j].strip() and ind(lines[j]) == 0:
-                    end = j
-                    break
-            return i, end
-    return None
-
-def sub_bounds(block, name, level):
-    pad = " " * level
-    for i, l in enumerate(block):
-        if re.match(r"^%s%s:\s*$" % (pad, re.escape(name)), l):
-            end = len(block)
-            for j in range(i + 1, len(block)):
-                if block[j].strip() and ind(block[j]) <= level:
-                    end = j
-                    break
-            return i, end
-    return None
-
-def ensure(block, name, value, level):
-    pad = " " * level
-    pat = re.compile(r"^%s%s:" % (pad, re.escape(name)))
-    for k, l in enumerate(block):
-        if pat.match(l):
-            block[k] = "%s%s: %s" % (pad, name, value)
-            return block
-    block.append("%s%s: %s" % (pad, name, value))
-    return block
-
-# remote
-for i, l in enumerate(lines):
-    if re.match(r"^remote:", l):
-        lines[i] = "remote: 'https://%s'" % remote
-        break
-else:
-    lines.append("remote: 'https://%s'" % remote)
-
-# api
-b = find("api")
-if b is None:
-    lines += ["api:", "  host: 0.0.0.0", "  port: %s" % port, "  ssl:",
-              "    enabled: true", "    cert: %s" % cert, "    key: %s" % key]
-else:
-    i, j = b
-    block = lines[i:j]
-    ensure(block, "host", "0.0.0.0", 2)
-    ensure(block, "port", port, 2)
-    s = sub_bounds(block, "ssl", 2)
-    if s is None:
-        block += ["  ssl:", "    enabled: true", "    cert: %s" % cert, "    key: %s" % key]
-    else:
-        si, sj = s
-        sub = block[si:sj]
-        ensure(sub, "enabled", "true", 4)
-        ensure(sub, "cert", cert, 4)
-        ensure(sub, "key", key, 4)
-        block = block[:si] + sub + block[sj:]
-    lines[i:j] = block
-
-# system.sftp
-b = find("system")
-if b is None:
-    lines += ["system:", "  sftp:", "    bind_port: %s" % sftp]
-else:
-    i, j = b
-    block = lines[i:j]
-    s = sub_bounds(block, "sftp", 2)
-    if s is None:
-        block += ["  sftp:", "    bind_port: %s" % sftp]
-    else:
-        si, sj = s
-        sub = block[si:sj]
-        ensure(sub, "bind_port", sftp, 4)
-        block = block[:si] + sub + block[sj:]
-    lines[i:j] = block
-
-open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
-print("remote, api.port %s, api.ssl, sftp %s written" % (port, sftp))
-PY
-
-  echo "--- api section ---"
-  sed -n '/^api:/,/^[a-z]/p' "$CFG" | sed '$d' || true
-  echo "--- remote ---"
-  grep -m1 '^remote:' "$CFG" || true
+function port_list(string $spec): array
+{
+    $ports = [];
+    if (preg_match('/^\s*(\d+)\s*-\s*(\d+)\s*$/', $spec, $m)) {
+        $from = max(1024, (int) $m[1]);
+        $to   = min(65535, (int) $m[2]);
+        for ($p = $from; $p <= $to; $p++) {
+            $ports[] = $p;
+        }
+    } elseif (ctype_digit(trim($spec))) {
+        $ports[] = (int) trim($spec);
+    }
+    return $ports;
 }
 
-# ---------------------------------------------------------------------
-#  Step 7 — Docker network repair (exact command, unchanged)
-# ---------------------------------------------------------------------
-kts_network_repair() {
-  if [[ ! -f $CFG || ! -x $WINGS_BIN ]]; then
-    echo "Wings or config.yml not ready — network repair skipped."
-    return 0
-  fi
-bash -s <<'BASH'
-set -Eeuo pipefail
+try {
+    require $panelDir . '/vendor/autoload.php';
+    /** @var \Illuminate\Foundation\Application $app */
+    $app = require $panelDir . '/bootstrap/app.php';
+    $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 
-CFG="/etc/pterodactyl/config.yml"
-WINGS="/usr/local/bin/wings"
-STAMP="$(date +%Y%m%d-%H%M%S)"
-BACKUP="${CFG}.backup-${STAMP}"
+    if ($mode === 'create') {
+        $locName  = $args['location']['name'] ?? 'KTS';
+        $locShort = $args['location']['short'] ?? 'kts';
 
-echo "=========================================="
-echo "  MIRACLE NODES | WINGS NETWORK REPAIR"
-echo "=========================================="
+        $location = Location::query()
+            ->where('short', $locShort)
+            ->orWhere('long', $locName)
+            ->first();
+        if (!$location) {
+            $location = $app->make(LocationCreationService::class)->handle([
+                'short' => $locShort,
+                'long'  => $locName,
+            ]);
+        }
 
-if [ "$(id -u)" -ne 0 ]; then
-  echo "ERROR: Run this command as root."
-  exit 1
+        $nodeName = (string) ($args['node']['name'] ?? 'KTS-01');
+        $node     = Node::query()->where('name', $nodeName)->first();
+        $created  = false;
+
+        if (!$node) {
+            $node = $app->make(NodeCreationService::class)->handle([
+                'name'               => $nodeName,
+                'description'        => (string) ($args['node']['description'] ?? 'Provisioned with KTS Host builder'),
+                'location_id'        => $location->id,
+                'fqdn'               => (string) $args['node']['fqdn'],
+                'scheme'             => (string) ($args['node']['scheme'] ?? 'https'),
+                'behind_proxy'       => (bool) ($args['node']['behind_proxy'] ?? false),
+                'public'             => true,
+                'maintenance_mode'   => false,
+                'memory'             => (int) ($args['node']['memory'] ?? 256000),
+                'memory_overallocate'=> 0,
+                'disk'               => (int) ($args['node']['disk'] ?? 80000),
+                'disk_overallocate'  => 0,
+                'upload_size'        => 1024,
+            ]);
+            $created = true;
+        }
+
+        $added = 0;
+        if ($node->allocations()->count() === 0) {
+            foreach (port_list((string) ($args['ports'] ?? '25565-25600')) as $p) {
+                Allocation::firstOrCreate([
+                    'node_id' => $node->id,
+                    'ip'      => '0.0.0.0',
+                    'port'    => $p,
+                ]);
+                $added++;
+            }
+        }
+
+        $outPath = (string) ($args['config_out'] ?? '');
+        if ($outPath !== '') {
+            file_put_contents($outPath, yaml_for($node) . "\n");
+        }
+
+        result([
+            'ok'           => true,
+            'location'     => ['id' => $location->id, 'long' => $location->long, 'short' => $location->short],
+            'node'         => [
+                'id'      => $node->id,
+                'name'    => $node->name,
+                'fqdn'    => $node->fqdn,
+                'scheme'  => $node->scheme,
+                'memory'  => $node->memory,
+                'disk'    => $node->disk,
+                'behind_proxy' => (bool) $node->behind_proxy,
+            ],
+            'created_node' => $created,
+            'allocations'  => $node->allocations()->count(),
+            'allocations_added' => $added,
+            'config'       => $outPath,
+        ]);
+    }
+
+    if ($mode === 'list') {
+        $rows = Node::query()->orderBy('id')->get(['id', 'name', 'scheme', 'fqdn'])
+            ->map(fn (Node $n) => [
+                'id'     => $n->id,
+                'name'   => $n->name,
+                'scheme' => $n->scheme,
+                'fqdn'   => $n->fqdn,
+            ])->all();
+
+        result(['ok' => true, 'nodes' => $rows]);
+    }
+
+    if ($mode === 'config') {
+        $id   = (int) ($args['node_id'] ?? 0);
+        $node = Node::query()->findOrFail($id);
+        $out  = (string) ($args['config_out'] ?? '');
+        if ($out === '') {
+            result(['ok' => false, 'error' => 'config_out missing']);
+        }
+        file_put_contents($out, yaml_for($node) . "\n");
+        result(['ok' => true, 'node' => ['id' => $node->id, 'name' => $node->name], 'config' => $out]);
+    }
+
+    result(['ok' => false, 'error' => 'unknown mode: ' . $mode]);
+} catch (\Throwable $e) {
+    result(['ok' => false, 'error' => $e->getMessage()]);
+}
+PHP
+chmod 0644 "$HELPER"
+
+panel_php() { # panel_php <mode> <json>  -> JSON lands in $PANEL_JSON_F
+  local mode=$1 payload=$2
+  local cmd=(php -d display_errors=stderr -d error_reporting=E_ALL "$HELPER" "$mode" "$payload")
+  case "$PANEL_RUNNER" in
+    runuser)
+      runuser -u "$PANEL_USER" -- "${cmd[@]}" >"$PANEL_JSON_F" 2>/dev/null
+      ;;
+    sudo)
+      sudo -n -u "$PANEL_USER" -- "${cmd[@]}" >"$PANEL_JSON_F" 2>/dev/null
+      ;;
+    *)
+      "${cmd[@]}" >"$PANEL_JSON_F" 2>/dev/null
+      ;;
+  esac
+}
+
+json_get() { jq -r "$1" "$PANEL_JSON_F" 2>/dev/null; }
+
+# ==============================================================================
+step "LOCATION · NODE · ALLOCATIONS"
+NODE_DESC="Provisioned with ${BRAND} builder"
+create_payload=$(jq -nc \
+  --arg ln "$LOCATION_NAME" --arg ls "$LOCATION_SHORT" \
+  --arg nn "$NODE_NAME" --arg fqdn "$NODE_FQDN" --arg scheme "$NODE_SCHEME" \
+  --argjson proxy "$BEHIND_PROXY" --argjson ram "$NODE_RAM" --argjson disk "$NODE_DISK" \
+  --arg ports "$NODE_PORTS" --arg pd "$PANEL_DIR" --arg desc "$NODE_DESC" '{
+    panel_dir: $pd,
+    location: { name: $ln, short: $ls },
+    node: { name: $nn, fqdn: $fqdn, scheme: $scheme, behind_proxy: $proxy,
+            memory: $ram, disk: $disk, description: $desc },
+    ports: $ports
+  }')
+
+if ! spin "Creating ${LOCATION_NAME} + ${NODE_NAME} (${NODE_RAM} MB RAM / ${NODE_DISK} MB disk) and allocations" \
+      panel_php create "$create_payload"; then
+  err=$(json_get '.error')
+  say ""
+  die "Panel said: ${err:-unknown error}"
 fi
 
-if [ ! -f "$CFG" ] || [ ! -x "$WINGS" ]; then
-  echo "ERROR: Wings or its configuration was not found."
-  exit 1
-fi
+LOC_ID=$(json_get '.location.id')
+NODE_ID=$(json_get '.node.id')
+CREATED=$(json_get '.created_node')
+ALLOCS=$(json_get '.allocations')
+ADDED=$(json_get '.allocations_added')
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "ERROR: Docker CLI is unavailable."
-  exit 1
-fi
-
-echo "[1/5] Checking existing Docker networks..."
-docker info >/dev/null
-
-if docker network inspect pterodactyl_nw >/dev/null 2>&1; then
-  EXISTING="$(docker network inspect pterodactyl_nw \
-    --format '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}')"
-  echo "Existing pterodactyl_nw: $EXISTING"
+ok "Location: $(json_get '.location.long') (id ${LOC_ID}, short $(json_get '.location.short'))"
+if [[ "$CREATED" == "true" ]]; then
+  ok "Node created: ${NODE_NAME} (id ${NODE_ID})"
 else
-  echo "pterodactyl_nw does not exist yet."
+  warn "Node ${NODE_NAME} already existed (id ${NODE_ID}) — reused"
 fi
+ok "Node limits: $(json_get '.node.memory') MB RAM · $(json_get '.node.disk') MB disk · $(json_get '.node.scheme')://$(json_get '.node.fqdn')"
+ok "Allocations on node: ${ALLOCS} (added ${ADDED})"
 
-echo "[2/5] Backing up Wings configuration..."
-cp -a "$CFG" "$BACKUP"
-echo "Backup: $BACKUP"
+[[ "$NODE_ID" =~ ^[0-9]+$ ]] || die "Panel did not return a node id."
 
-echo "[3/5] Checking the Wings Docker configuration..."
-if grep -qE '^docker:' "$CFG"; then
-  if grep -qE '^[[:space:]]+subnet:[[:space:]]*172\.20\.0\.0/16' "$CFG" &&
-     grep -qE '^[[:space:]]+gateway:[[:space:]]*172\.20\.0\.1' "$CFG" &&
-     grep -qE '^[[:space:]]+name:[[:space:]]*pterodactyl_nw' "$CFG"; then
-    echo "The expected network configuration is already present."
-  else
-    echo "ERROR: A Docker section exists but differs from the known working config."
-    echo "No configuration was overwritten. Review: $CFG"
-    exit 1
-  fi
-else
-  cat >> "$CFG" <<'EOF'
-
-docker:
-  network:
-    interface: 172.20.0.1
-    name: pterodactyl_nw
-    driver: bridge
-    network_mode: pterodactyl_nw
-    interfaces:
-      v4:
-        subnet: 172.20.0.0/16
-        gateway: 172.20.0.1
-EOF
-fi
-
-echo "[4/5] Checking the config and restarting Wings..."
-if ! timeout 8 "$WINGS" --debug >/tmp/wings-repair-check.log 2>&1; then
-  if grep -qiE 'unknown flag|unknown command|flag provided but not defined' /tmp/wings-repair-check.log; then
-    echo "Config check inconclusive; this Wings version does not accept the test invocation."
-  else
-    echo "Wings validation/startup test failed:"
-    tail -40 /tmp/wings-repair-check.log
-    cp -a "$BACKUP" "$CFG"
-    echo "Restored backup because the test failed."
-    exit 1
-  fi
-fi
-
-systemctl restart wings
-sleep 3
-
-echo "[5/5] Final status..."
-if systemctl is-active --quiet wings; then
-  echo "SUCCESS: Wings is running."
-  systemctl status wings --no-pager -l || true
-  docker network inspect pterodactyl_nw \
-    --format 'Network={{.Name}} Subnet={{range .IPAM.Config}}{{.Subnet}}{{end}} Gateway={{range .IPAM.Config}}{{.Gateway}}{{end}}' \
-    || true
-  journalctl -u wings -n 15 --no-pager || true
-else
-  echo "ERROR: Wings did not remain active."
-  systemctl stop wings || true
-  echo "Recent logs:"
-  journalctl -u wings -n 50 --no-pager || true
-  echo "Config backup retained at: $BACKUP"
-  echo "Inspect the logs before restoring or changing configuration."
-  exit 1
-fi
-BASH
+# ------------------------------ NODE FIX -------------------------------------
+install_config() { # install_config <yaml tmp>
+  local src=$1
+  [[ -s "$src" ]] || return 1
+  grep -q '^api:' "$src" || return 1
+  umask 077
+  install -m 0600 "$src" "$CONFIG_DIR/config.yml"
+  return 0
 }
 
-# ---------------------------------------------------------------------
-#  Step 8 — free the daemon port and start Wings
-# ---------------------------------------------------------------------
-kts_start() {
-  if [[ ! -f $CFG ]]; then
-    echo "No config.yml — Wings cannot start yet."
-    return 0
+# the panel signs the config with letsencrypt paths; use the self-signed pair
+point_ssl_at_selfsigned() {
+  local cfg="$CONFIG_DIR/config.yml" tmp
+  [[ -f "$cfg" ]] || return 1
+  tmp=$(mktemp)
+  sed -E \
+    -e "s|^([[:space:]]*)cert:.*|\1cert: ${CERT_FULLCHAIN}|" \
+    -e "s|^([[:space:]]*)key:.*|\1key: ${CERT_KEY}|" \
+    "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
+  umask 077
+  install -m 0600 "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  return 0
+}
+
+fix_node() { # fix_node <id> <name>
+  local id=$1 name=$2
+  say ""
+  say "  ${IB}${B}NODE FIX${R} ${D}→ ${name} (#${id})${R}"
+
+  local tmp; tmp=$(mktemp /tmp/kts-wings-XXXXXX); chmod 666 "$tmp"
+  if ! spin "Generating signed wings config from the panel database" \
+        panel_php config "$(jq -nc --argjson id "$id" --arg out "$tmp" --arg pd "$PANEL_DIR" '{panel_dir:$pd, node_id:$id, config_out:$out}')"; then
+    rm -f "$tmp"
+    die "Could not generate the config: $(json_get '.error')"
+  fi
+  if ! install_config "$tmp"; then
+    rm -f "$tmp"
+    die "The panel returned an unexpected config payload."
+  fi
+  rm -f "$tmp"
+  ok "config.yml written (${CONFIG_DIR}/config.yml)"
+
+  local port base ssl_enabled
+  port=$(awk '/^[[:space:]]*port:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  base=$(awk '/^[[:space:]]*data:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  ssl_enabled=$(awk '/^[[:space:]]*enabled:/{print $2; exit}' "$CONFIG_DIR/config.yml")
+  if [[ -n "$port" ]]; then ok "wings will answer on port ${port}"; fi
+  if [[ -n "$base" ]]; then
+    mkdir -p "${base}/volumes" "${base}/archives"
+    ok "Data dir ready: ${base}"
+  fi
+  if [[ "$ssl_enabled" == "true" ]]; then
+    if [[ ! -s "$CERT_FULLCHAIN" || ! -s "$CERT_KEY" ]]; then
+      make_selfsigned_cert || die "Could not create the certificate in ${CERT_DIR}"
+    fi
+    point_ssl_at_selfsigned || warn "Could not point the ssl block at ${CERT_DIR}"
+    ok "TLS: ${CERT_FULLCHAIN} + ${CERT_KEY}"
+  else
+    ok "TLS: disabled on this node (proxy mode)"
   fi
 
-  # ERROR 1 — port 8080 already in use
-  local holders pids pid name
-  holders=$(ss -ltnpH 'sport = :8080' 2>/dev/null || true)
-  if [[ -n $holders ]]; then
-    echo "Port 8080 is in use:"
-    printf '%s\n' "$holders"
-    pids=$(printf '%s\n' "$holders" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
-    for pid in $pids; do
-      name=$(ps -o comm= -p "$pid" 2>/dev/null || true)
-      case "$name" in
-        wings|docker-proxy)
-          echo "Stopping stale $name (pid $pid)"
-          kill "$pid" 2>/dev/null || true
-          ;;
-        *)
-          echo "Left $name (pid $pid) alone — not a Wings process."
-          ;;
-      esac
-    done
-    sleep 2
+  say "  ${D}Repairing Docker networking (address pools + stale networks)…${R}"
+  if ! repair_docker_network; then
+    die "Docker networking could not be repaired — run: docker network prune -f && systemctl restart docker"
+  fi
+  if [[ "${WINGS_V4_CHANGED:-0}" == "1" ]]; then
+    warn "Docker pool ${WINGS_V4_OLD} was already taken → wings switched to ${WINGS_V4_SUBNET}"
+  fi
+  if [[ -n "${WINGS_V4_SUBNET:-}" ]]; then
+    ok "wings network: ${WINGS_NET_NAME} · ${WINGS_V4_SUBNET} · gateway ${WINGS_V4_GATEWAY}"
+  fi
+
+  # wings has no --version flag; --help is the only safe way to prove it runs
+  spin "Verifying the Wings binary" bash -c "install -d /run/wings && test -x '$WINGS_BIN' && '$WINGS_BIN' --help >/dev/null 2>&1" \
+    || die "Wings binary is missing or broken."
+
+  # a manual `wings` run — or anything else — holding the port makes systemd
+  # fail with "bind: address already in use"; clear it before we start.
+  WINGS_PORT="${port:-8080}"
+  if [[ -n "$(port_owner_pids "$WINGS_PORT")" ]]; then
+    spin "Freeing port ${WINGS_PORT}" free_port "$WINGS_PORT" \
+      || warn "Port ${WINGS_PORT} is still busy — check: ss -ltnp | grep ':${WINGS_PORT}'"
   fi
 
   systemctl daemon-reload
-  if ! systemctl restart wings; then
-    echo "ERROR: systemctl restart wings failed."
-    journalctl -u wings -n 40 --no-pager || true
-    return 1
-  fi
-
-  local i
-  for i in $(seq 1 12); do
-    sleep 1
-    ss -ltnH 'sport = :8080' 2>/dev/null | grep -q . && break
-  done
-
-  echo "service : $(systemctl is-active wings 2>/dev/null)"
-  ss -ltnp 2>/dev/null | grep -E ':(8080|2022)\b' || echo "ports   : 8080/2022 not listening yet"
-}
-
-# ---------------------------------------------------------------------
-#  Step 9 — health check for the six reported problems
-# ---------------------------------------------------------------------
-kts_verify() {
-  [[ -f $STATE_FILE ]] && . "$STATE_FILE"
-
-  echo "── 1 · daemon port ─────────────────────────────"
-  if ss -ltnH 'sport = :8080' 2>/dev/null | grep -q .; then
-    echo "OK   wings is listening on 8080"
-    ss -ltnpH 'sport = :8080' | head -n1
-  else
-    echo "FAIL nothing is listening on 8080 — check: journalctl -u wings -n 50"
-  fi
-
-  echo
-  echo "── 2 · TLS files ───────────────────────────────"
-  if [[ -r $CERT_FILE && -r $KEY_FILE ]]; then
-    echo "OK   certificate and key are readable"
-    openssl x509 -in "$CERT_FILE" -noout -subject -enddate 2>/dev/null || true
-  else
-    echo "FAIL $CERT_FILE or $KEY_FILE is missing"
-  fi
-
-  echo
-  echo "── 3 · certificate trust ───────────────────────"
-  if [[ -r $CERT_FILE ]]; then
-    if openssl verify "$CERT_FILE" >/dev/null 2>&1; then
-      echo "OK   certificate is trusted by this machine's store"
-    else
-      echo "WARN self-signed (added to the local trust store; the panel may still warn)"
-      echo "     Panel on another server: copy $CERT_FILE to its /usr/local/share/ca-certificates/"
-      echo "     and run update-ca-certificates there, or front Wings with a tunnel + real certificate."
+  systemctl reset-failed wings >/dev/null 2>&1 || true
+  if ! spin "Starting wings" systemctl restart wings; then
+    warn "wings did not start — repairing docker networking and retrying once"
+    repair_docker_network || true
+    systemctl reset-failed wings >/dev/null 2>&1 || true
+    if ! spin "Starting wings (retry)" systemctl restart wings; then
+      say ""; say "  ${D}Last 25 log lines:${R}"
+      journalctl -u wings -n 25 --no-pager 2>/dev/null | sed 's/^/     /' || true
+      die "wings failed to start."
     fi
-    openssl x509 -in "$CERT_FILE" -noout -issuer 2>/dev/null || true
   fi
 
-  echo
-  echo "── 4 · local / public HTTPS ────────────────────"
-  local lcode phttps phttp
-  lcode=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 8 "https://127.0.0.1:8080/" 2>/dev/null || true)
-  if [[ $lcode == 401 ]]; then
-    echo "OK   local https 401 — healthy (Wings requires the node token)"
-  else
-    echo "WARN local https returned ${lcode:-no answer}"
-  fi
-
-  phttps=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "https://$NODE_FQDN:8080/" 2>/dev/null || true)
-  phttp=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "http://$NODE_FQDN:8080/" 2>/dev/null || true)
-  echo "public https : ${phttps:-no answer}"
-  echo "public http  : ${phttp:-no answer}"
-  if [[ -z $phttps && -n $phttp && $phttp != 000 ]]; then
-    echo "WARN public 8080 answers plain HTTP — a tunnel/proxy terminates TLS."
-    echo "     Point the panel node at the port/protocol that proxy really serves."
-  fi
-
-  echo
-  echo "── 5 · server configs (total_configs) ──────────"
-  if [[ -f $WINGS_LOG ]]; then
-    echo "last log line: $(grep -o 'total_configs=[0-9]*' "$WINGS_LOG" 2>/dev/null | tail -n1)"
-    grep -iE 'total_configs=0' "$WINGS_LOG" >/dev/null 2>&1 && \
-      echo "NOTE config.yml was fetched fresh for node ${NODE_ID:-?} — id/token now match the panel"
-  else
-    echo "log not created yet"
-  fi
-  [[ -f $CFG ]] && grep -m1 '^uuid:' "$CFG" 2>/dev/null || true
-  [[ -f $CFG ]] && grep -m1 '^remote:' "$CFG" 2>/dev/null || true
-
-  echo
-  echo "── 6 · Docker network ──────────────────────────"
-  if command -v docker >/dev/null 2>&1; then
-    docker network inspect pterodactyl_nw \
-      --format 'OK   pterodactyl_nw {{range .IPAM.Config}}{{.Subnet}} gw {{.Gateway}}{{end}}' 2>/dev/null \
-      || echo "WARN pterodactyl_nw not created yet (it appears on the first server boot)"
-  fi
-}
-
-# ---------------------------------------------------------------------
-#  Logs
-# ---------------------------------------------------------------------
-show_logs() {
-  printf '\n  %s\n' "$(grad "$RULE" 2)"
-  printf '  %s\n' "$(grad 'WINGS LOGS' 1)"
-  printf '  %s\n' "$(grad "$RULE" 4)"
-
-  if [[ $ANIM -eq 1 ]]; then
-    local f=( '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏' ) i
-    for i in 0 1 2 3 4 5 6; do
-      printf '\r  %s%s%s %scollecting node logs…%s' "$C_CY" "${f[$i]}" "$C_RESET" "$C_DIM" "$C_RESET"
-      sleep 0.08
-    done
-    printf '\r\033[K'
-  fi
-
-  printf '  %sservice%s\n' "$C_DIM" "$C_RESET"
-  systemctl is-active wings 2>/dev/null | sed 's/^/      /' || printf '      unknown\n'
-  printf '  %slistening ports%s\n' "$C_DIM" "$C_RESET"
-  ss -ltnp 2>/dev/null | grep -E ':(8080|2022)\b' | sed 's/^/      /' || printf '      none\n'
-  printf '  %swings.log (last 40)%s\n' "$C_DIM" "$C_RESET"
-  if [[ -f $WINGS_LOG ]]; then
-    tail -n 40 "$WINGS_LOG" 2>/dev/null | sed 's/^/      /'
-  else
-    printf '      %s not found\n' "$WINGS_LOG"
-  fi
-  printf '  %sjournalctl (last 40)%s\n' "$C_DIM" "$C_RESET"
-  journalctl -u wings -n 40 --no-pager 2>/dev/null | sed 's/^/      /' || printf '      unavailable\n'
-
-  if [[ ${KTS_LIVE_LOG:-1} != 0 ]]; then
-    printf '  %slive log — following for 12s%s\n' "$C_DIM" "$C_RESET"
-    timeout 12 journalctl -u wings -f --no-pager 2>/dev/null | sed 's/^/      /' || true
-    printf '  %s(live view ended)%s\n' "$C_DIM" "$C_RESET"
-  fi
-  printf '  %s\n\n' "$(grad "$RULE" 6)"
-}
-
-# ---------------------------------------------------------------------
-#  Summary
-# ---------------------------------------------------------------------
-summary() {
-  local total=$((SECONDS - START_ALL)) f
-  printf '\n'
-  progress_bar "$STEP_NO" "$TOTAL_STEPS"
-  printf '\n\n'
-
-  if [[ ${#FAILED[@]} -eq 0 ]]; then
-    box_top
-    box_title '✔  NODE READY'
-    printf '  %s│%s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 7)" "$C_RESET"
-    box_kv 'panel'  "$PANEL_FQDN"
-    box_kv 'node'   "$NODE_FQDN"
-    box_kv 'name'   "$NODE_NAME"
-    box_kv 'ram'    '128 GB'
-    box_kv 'disk'   '70 GB'
-    box_kv 'port'   "$NODE_DAEMON_PORT → wings $WINGS_PORT"
-    box_kv 'sftp'   "$NODE_SFTP_PORT"
-    box_kv 'cert'   "$CERT_FILE"
-    box_kv 'config' "$CFG"
-    box_kv 'time'   "${total}s"
-    box_bot
-    printf '\n  %s\n\n' "$(grad 'KTS Host — Powering Your Hosting Journey' 2)"
-    exit 0
-  fi
-
-  box_top
-  box_title "✘  FINISHED WITH ${#FAILED[@]} FAILED STEP(S)"
-  printf '  %s│%s%s│%s\n' "$C_DEEP" "$C_RESET" "$(grad "$(printf '─%.0s' $(seq 1 $BOX_W))" 7)" "$C_RESET"
-  for f in "${FAILED[@]}"; do
-    box_text "$C_YL· $f$C_RESET" $((2 + ${#f}))
+  local up=0
+  for _ in $(seq 1 30); do
+    if have ss && ss -ltn 2>/dev/null | grep -q "[:.]${port:-8080}[[:space:]]"; then up=1; break; fi
+    if have ss; then sleep 1; else up=1; break; fi
+    printf '.'
   done
-  box_kv 'time' "${total}s"
-  box_bot
   printf '\n'
-  exit 1
+  if [[ $up -eq 1 ]]; then
+    ok "wings is listening on port ${port:-8080} · status: $(systemctl is-active wings)"
+  else
+    warn "wings is running but port ${port:-8080} was not seen listening yet — check the logs."
+  fi
+  return 0
 }
 
-# ---------------------------------------------------------------------
-#  Main
-# ---------------------------------------------------------------------
-main() {
-  if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-    printf '%sThis script must run as root. Try: sudo bash %s%s\n' "$C_RD" "$0" "$C_RESET" >&2
-    exit 1
-  fi
+fix_node "$NODE_ID" "$NODE_NAME"
 
-  if [[ ! -t 0 || ! -t 1 ]]; then
-    printf '%sThis script needs an interactive terminal (it asks for the panel and node FQDN).%s\n' \
-      "$C_RD" "$C_RESET" >&2
-    exit 1
-  fi
+# ==============================================================================
+step "FIX & START"
+if ! spin "Reading nodes from the panel database" panel_php list "$(jq -nc --arg pd "$PANEL_DIR" '{panel_dir:$pd}')"; then
+  die "Could not read nodes: $(json_get '.error')"
+fi
 
-  banner
-  wizard
-  autodetect
-  show_plan
+mapfile -t node_ids < <(jq -r '.nodes[].id' "$PANEL_JSON_F")
+mapfile -t node_names < <(jq -r '.nodes[].name' "$PANEL_JSON_F")
+mapfile -t node_urls < <(jq -r '.nodes[] | "\(.scheme)://\(.fqdn)"' "$PANEL_JSON_F")
 
-  run_step "preflight"                    'kts_preflight'      || summary
-  run_step "docker + base packages"       'kts_packages'       || summary
-  run_step "panel location + node"        'kts_panel_node'     || summary
-  run_step "wings binary + service"       'kts_wings'          || summary
-  run_step "TLS certificate"              'kts_certs'          || summary
-  run_step "wings config (remote + TLS)"  'kts_wings_config'   || summary
-  run_step "docker network repair"        'kts_network_repair' || summary
-  run_step "free port 8080 + start wings" 'kts_start'          || true
-  run_step "health check"                 'kts_verify'         || true
+[[ ${#node_ids[@]} -gt 0 ]] || die "The panel has no nodes."
 
-  show_logs
-  summary
+say ""
+say "  ${B}Available nodes${R}"
+for i in "${!node_ids[@]}"; do
+  printf '  [%s%d%s] [%s%s%s] - [%s%s%s]\n' \
+    "$YL" "$((i + 1))" "$R" "$CY" "${node_names[$i]}" "$R" "$BL" "${node_urls[$i]}" "$R"
+done
+say ""
+printf '  %s-Enter Number of node to fix and start%s: ' "$B" "$R"
+read -r pick </dev/tty || pick=""
+if [[ ! "$pick" =~ ^[0-9]+$ ]] || ((pick < 1 || pick > ${#node_ids[@]})); then
+  die "Not a valid node number."
+fi
+SEL_ID=${node_ids[$((pick - 1))]}
+SEL_NAME=${node_names[$((pick - 1))]}
+
+# panel fqdn — same one as before, confirm or correct
+step "PANEL FQDN (FINAL)"
+final_panel=$(ask "PANEL FQDN (FINAL)" "e.g. panel.example.com" "$panel_input")
+final_panel=${final_panel#http://}; final_panel=${final_panel#https://}; final_panel=${final_panel%/}
+if [[ "$final_panel" != "$panel_input" ]]; then
+  panel_input="$final_panel"
+  PANEL_URL="${PANEL_SCHEME}://${panel_input}"
+  ok "Panel URL now ${PANEL_URL}"
+else
+  ok "Panel URL unchanged: ${PANEL_URL}"
+fi
+
+fix_node "$SEL_ID" "$SEL_NAME"
+
+bar 100 "all checks passed"
+
+summary_card() {
+  box_top
+  _bline "${BRAND_UP}  ·  NODE READY" "$B$GR"
+  box_mid
+  _bline "node      ${SEL_NAME} (#${SEL_ID})"
+  _bline "panel     ${PANEL_URL}"
+  _bline "wings     $(systemctl is-active wings 2>/dev/null || echo unknown)  ·  port ${WINGS_PORT:-8080}"
+  _bline "network   ${WINGS_V4_SUBNET:-auto}  ·  gateway ${WINGS_V4_GATEWAY:-auto}"
+  _bline "tls       ${CERT_FULLCHAIN}"
+  _bline "build     $((SECONDS - STEP_T0))s"
+  box_bot
 }
+summary_card
 
-main "$@"
+# ==============================================================================
+step "LIVE LOGS"
+kv "node" "${SEL_NAME} (#${SEL_ID})"
+kv "panel" "${PANEL_URL}"
+kv "wings" "$(systemctl is-active wings 2>/dev/null || echo unknown)"
+kv "port" "${WINGS_PORT:-8080} (api · tls)  2022 (sftp)"
+say ""
+say "  ${D}streaming journalctl -u wings -f — press Ctrl+C to stop${R}"
+hr
+say ""
+
+trap 'cleanup_all; say ""; say "${D}Logs detached. wings keeps running in the background.${R}"; exit 0' INT TERM
+journalctl -u wings -n 40 -f --no-pager -o short-iso \
+  | while IFS= read -r logline; do
+      case "$logline" in
+        *level=error* | *ERROR* | *error*) printf '%s%s%s\n' "$RD" "$logline" "$R" ;;
+        *level=warn* | *WARN* | *warning*) printf '%s%s%s\n' "$YL" "$logline" "$R" ;;
+        *successfully* | *Success* | *listening*) printf '%s%s%s\n' "$GR" "$logline" "$R" ;;
+        *) printf '%s%s%s\n' "$D" "$logline" "$R" ;;
+      esac
+    done
